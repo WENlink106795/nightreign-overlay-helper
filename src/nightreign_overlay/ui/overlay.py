@@ -13,6 +13,8 @@ implementing :meth:`OverlayWindow.paint_overlay` in unscaled coordinates.
 
 from __future__ import annotations
 
+import ctypes
+import sys
 from collections.abc import Callable
 from typing import Any
 
@@ -43,6 +45,62 @@ log = get_logger(__name__)
 WINDOW_MODE_BACKGROUND = QColor(32, 32, 32)
 #: Distance between the top of the primary screen and a freshly placed overlay.
 DEFAULT_TOP_MARGIN = 48
+
+_GWL_EXSTYLE = -20
+_WS_EX_TOPMOST = 0x00000008
+_GW_HWNDPREV = 3
+_MAX_ZORDER_WALK = 64
+_WIN32_USER32: Any = None
+
+
+def _get_win32_user32() -> Any:
+    """Lazily initialize read-only Win32 z-order inspection functions."""
+    global _WIN32_USER32
+    if _WIN32_USER32 is not None:
+        return _WIN32_USER32
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)  # type: ignore[attr-defined]
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetWindowLongW.restype = wintypes.LONG
+    user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetWindow.restype = wintypes.HWND
+    _WIN32_USER32 = user32
+    return user32
+
+
+def _win32_needs_topmost(window_id: int) -> bool:
+    """Return True only if ``window_id`` lost WS_EX_TOPMOST or sits below the foreground window.
+
+    Blindly calling ``SetWindowPos(HWND_TOPMOST)`` every second pokes DWM z-order
+    and can knock DX12 borderless games out of Independent Flip / MPO.
+    """
+    if sys.platform != "win32" or not window_id:
+        return False
+    try:
+        from ctypes import wintypes
+
+        user32 = _get_win32_user32()
+        hwnd = wintypes.HWND(window_id)
+        if not (user32.GetWindowLongW(hwnd, _GWL_EXSTYLE) & _WS_EX_TOPMOST):
+            return True
+        foreground = user32.GetForegroundWindow()
+        if not foreground or foreground == window_id:
+            return False
+        # Walk upward in z-order: if the foreground window appears above our overlay,
+        # borderless full-screen presentation pushed us down and we must reassert.
+        cursor = user32.GetWindow(hwnd, _GW_HWNDPREV)
+        for _ in range(_MAX_ZORDER_WALK):
+            if not cursor:
+                return False
+            if cursor == foreground:
+                return True
+            cursor = user32.GetWindow(cursor, _GW_HWNDPREV)
+        return False
+    except (AttributeError, OSError, ctypes.ArgumentError) as exc:
+        log.debug("Win32 z-order probe failed; falling back to topmost reassert: %s", exc)
+        return True
 
 
 def _is_position(value: Any) -> bool:
@@ -112,6 +170,10 @@ class OverlayManager(QObject):
         self._app_config = app_config
         self._game_monitor = game_monitor
         self._windows: list[OverlayWindow] = []
+        self._topmost_dirty = True
+        self._topmost_probe: Callable[[int], bool] | None = (
+            _win32_needs_topmost if sys.platform == "win32" and backend.name == "windows" else None
+        )
         #: Shared with capture / input through the service registry.
         self.foreground = ForegroundPolicy(app_config, game_monitor, self)
 
@@ -147,25 +209,41 @@ class OverlayManager(QObject):
     def register(self, window: OverlayWindow) -> None:
         if window not in self._windows:
             self._windows.append(window)
+            self._topmost_dirty = True
 
     def unregister(self, window: OverlayWindow) -> None:
         if window in self._windows:
             self._windows.remove(window)
 
     def _on_mode_changed(self, _mode: str) -> None:
+        self._topmost_dirty = True
         for window in self.windows():
             window.apply_window_mode()
 
     def _on_foreground_changed(self) -> None:
+        self._topmost_dirty = True
         for window in self.windows():
             window.update_visibility()
-            window.update()
+            if window.isVisible() and window.refresh_drag_hint():
+                window.update()
 
     def _reassert_topmost(self) -> None:
-        # Borderless full screen games tend to push other topmost windows down; re-assert periodically.
+        # Borderless full screen games can push topmost overlays down, but calling
+        # SetWindowPos unconditionally every second disrupts DWM MPO / Independent Flip.
+        # Only reassert when the native z-order actually slipped (or after focus/visibility change).
+        probe = self._topmost_probe
+        if probe is None and not self._topmost_dirty:
+            return
+        had_visible = False
         for window in self._windows:
-            if window.isVisible():
-                self._backend.ensure_topmost(int(window.winId()))
+            if not window.isVisible():
+                continue
+            had_visible = True
+            hwnd = int(window.winId())
+            if probe is None or probe(hwnd):
+                self._backend.ensure_topmost(hwnd)
+        if had_visible or probe is None:
+            self._topmost_dirty = False
 
 
 class OverlayWindow(QWidget):
@@ -206,6 +284,7 @@ class OverlayWindow(QWidget):
         self._position_ready = False
         self._drag_offset: QPoint | None = None
         self._keep_game_focus = False
+        self._last_drag_hint = False
 
         self.setWindowTitle(title)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -266,9 +345,27 @@ class OverlayWindow(QWidget):
     def update_visibility(self) -> None:
         visible = self.should_be_visible()
         if visible and not self.isVisible():
+            self._last_drag_hint = self._is_drag_hint_visible()
             self.show()
+            self.manager._topmost_dirty = True
         elif not visible and self.isVisible():
             self.hide()
+
+    def _is_drag_hint_visible(self) -> bool:
+        return (
+            self.transparent_mode
+            and self.drag_hint_enabled
+            and self.config.input_mode.value == "normal"
+            and self.manager.foreground.is_ui_active("main_window")
+        )
+
+    def refresh_drag_hint(self) -> bool:
+        """Return True if the translucent drag-hint chrome changed and needs a repaint."""
+        active = self._is_drag_hint_visible()
+        if active == self._last_drag_hint:
+            return False
+        self._last_drag_hint = active
+        return True
 
     def apply_window_mode(self) -> None:
         """(Re)apply window flags for the current presentation mode and click-through setting."""
@@ -302,6 +399,7 @@ class OverlayWindow(QWidget):
             self._move_to(position)
         finally:
             self._applying_mode = False
+        self._last_drag_hint = self._is_drag_hint_visible()
         self.update_visibility()
         self.update()
 
@@ -353,15 +451,12 @@ class OverlayWindow(QWidget):
         painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
         if not self.transparent_mode:
             painter.fillRect(self.rect(), WINDOW_MODE_BACKGROUND)
-        elif (
-            self.drag_hint_enabled
-            and self.config.input_mode.value == "normal"
-            and self.manager.foreground.is_ui_active("main_window")
-        ):
+        elif self._is_drag_hint_visible():
             # Keep the normal transparent overlay invisible until the main window is open for positioning.
             painter.fillRect(self.rect(), QColor(255, 255, 255, 20))
             painter.setPen(QColor(255, 255, 255, 50))
             painter.drawRect(self.rect().adjusted(0, 0, -1, -1))
+        self._last_drag_hint = self._is_drag_hint_visible()
         painter.scale(self.scale_factor, self.scale_factor)
         self.paint_overlay(painter)
 
@@ -458,9 +553,22 @@ class OverlayWindow(QWidget):
         """Apply a final logical size while keeping the configured horizontal anchor."""
         old_width = self.width()
         old_x = self.x()
+        value = self.config.position.value
+        # Skip redundant fixed-size updates and transparent repaints when geometry is unchanged.
+        if (
+            self._position_ready
+            and old_width == width
+            and self.height() == height
+            and self.minimumWidth() == width
+            and self.maximumWidth() == width
+            and self.minimumHeight() == height
+            and self.maximumHeight() == height
+            and value is not None
+            and value[0] is not None
+        ):
+            return
         self.setFixedSize(width, height)
         if self._position_ready:
-            value = self.config.position.value
             if value is None or value[0] is None:
                 self._on_position_changed(value)
             elif old_width != width:

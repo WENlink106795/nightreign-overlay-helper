@@ -6,6 +6,8 @@ import cv2
 import numpy as np
 
 PINK_RATIO_THRESHOLD = 0.80
+_PINK_LOWER = np.array((135, 12, 40), dtype=np.uint8)
+_PINK_UPPER = np.array((150, 255, 255), dtype=np.uint8)
 
 
 def pink_ratio(rgb: np.ndarray) -> float:
@@ -23,7 +25,7 @@ def pink_ratio(rgb: np.ndarray) -> float:
         raise ValueError("Expected a nonempty icon")
     small = cv2.resize(rgb, (32, 32), interpolation=cv2.INTER_AREA)
     hsv = cv2.cvtColor(small, cv2.COLOR_RGB2HSV)
-    mask = cv2.inRange(hsv, (135, 12, 40), (150, 255, 255))
+    mask = cv2.inRange(hsv, _PINK_LOWER, _PINK_UPPER)
     return cv2.countNonZero(mask) / 1024
 
 

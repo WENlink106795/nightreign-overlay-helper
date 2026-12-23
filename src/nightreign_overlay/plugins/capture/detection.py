@@ -41,11 +41,33 @@ def helper_path() -> Path:
     return Path(__file__).resolve().parents[4] / "bin" / HELPER_FILENAME
 
 
-def select_fastest(report: object) -> str:
-    """Accept only a complete, well-formed two-phase benchmark; never rank failed samples."""
+def _is_finite_number(value: object) -> bool:
+    """Return True for finite int/float numbers while excluding booleans."""
+    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _validate_method_samples(result: dict, *, legacy: bool) -> float:
+    """Validate one passing method's pattern score and timing samples; return median ms."""
+    samples = result.get("samples_ms")
+    score = result.get("max_color_error" if legacy else "min_marker_contrast")
+    lower, upper = (0, 12) if legacy else (8, 255)
+    # Require an error-free result, in-range pattern score, and exactly 6 positive finite timings.
+    if (
+        result.get("error")
+        or not _is_finite_number(score)
+        or not lower <= score <= upper
+        or not isinstance(samples, list)
+        or len(samples) != 6
+        or any(not _is_finite_number(sample) or sample <= 0 for sample in samples)
+    ):
+        raise ValueError("Invalid capture validation or timing samples")
+    return statistics.median(samples)
+
+
+def _validate_report_results(report: object) -> tuple[bool, list]:
+    """Verify the top-level benchmark envelope and return ``(legacy, results)``."""
     if not isinstance(report, dict) or report.get("version") not in (1, 2):
         raise ValueError("Invalid capture benchmark format")
-    legacy = report["version"] == 1
     if report.get("complete") is not True or report.get("renderer") != "D3D12/flip-discard":
         raise ValueError("Incomplete DirectX benchmark")
     if report.get("error"):
@@ -53,8 +75,14 @@ def select_fastest(report: object) -> str:
     results = report.get("results")
     if not isinstance(results, list) or len(results) != len(TEST_METHODS):
         raise ValueError("Missing capture method results")
-    seen = set()
-    candidates = []
+    return report["version"] == 1, results
+
+
+def select_fastest(report: object) -> str:
+    """Accept only a complete, well-formed two-phase benchmark; never rank failed samples."""
+    legacy, results = _validate_report_results(report)
+    seen: set[str] = set()
+    candidates: list[tuple[float, str]] = []
     for result in results:
         if not isinstance(result, dict):
             raise ValueError("Invalid capture method result")
@@ -64,26 +92,7 @@ def select_fastest(report: object) -> str:
         seen.add(mode)
         if result.get("valid") is not True:
             continue
-        samples = result.get("samples_ms")
-        score = result.get("max_color_error" if legacy else "min_marker_contrast")
-        lower, upper = (0, 12) if legacy else (8, 255)
-        if (
-            result.get("error")
-            or not isinstance(score, int | float)
-            or isinstance(score, bool)
-            or not lower <= score <= upper
-            or not isinstance(samples, list)
-            or len(samples) != 6
-            or any(
-                not isinstance(sample, int | float)
-                or isinstance(sample, bool)
-                or not math.isfinite(sample)
-                or sample <= 0
-                for sample in samples
-            )
-        ):
-            raise ValueError("Invalid capture validation or timing samples")
-        candidates.append((statistics.median(samples), mode))
+        candidates.append((_validate_method_samples(result, legacy=legacy), mode))
     if not candidates:
         raise ValueError("No capture method passed both color patterns")
     return min(candidates)[1]
@@ -143,6 +152,8 @@ def display_geometries() -> list[tuple[str, tuple[int, int, int, int]]]:
 
 
 class CaptureSetupController(QObject, CaptureSetupApi):
+    """Supervises the out-of-process D3D12 capture probe and persists the fastest valid method."""
+
     changed = pyqtSignal()
 
     def __init__(self, config: CaptureConfig, root: Path, tr: Callable, pause: Callable, parent: QObject):
@@ -213,6 +224,7 @@ class CaptureSetupController(QObject, CaptureSetupApi):
         self.prompt_setup(parent)
 
     def start(self, geometry: tuple[int, int, int, int]) -> None:
+        """Launch the isolated probe binary for ``geometry`` while pausing live capture."""
         if (
             not self.config.collection_enabled.value
             or self.active
@@ -231,6 +243,7 @@ class CaptureSetupController(QObject, CaptureSetupApi):
             self._fail("component")
             return
         try:
+            # Isolate each probe run into its own timestamped folder so diagnostic logs remain intact.
             directory = (
                 user_data_dir() / "capture-tests" / f"{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
             )
@@ -242,6 +255,7 @@ class CaptureSetupController(QObject, CaptureSetupApi):
             for key, value in zip(("x", "y", "width", "height"), geometry, strict=True):
                 arguments.extend((f"--{key}", str(value)))
             self.process.setArguments(arguments)
+            # Pause production capture first so the probe never contends with the live backend.
             self._pause(True)
             self.active = True
             self.status = self.tr("detection.running")
@@ -276,6 +290,7 @@ class CaptureSetupController(QObject, CaptureSetupApi):
             self._fail("start" if error == QProcess.ProcessError.FailedToStart else "process")
 
     def _finished(self, code: int, status: QProcess.ExitStatus) -> None:
+        """Validate the completed probe report and persist the winning mode (or fall back to mss)."""
         if not self.active:
             return
         try:
@@ -295,6 +310,7 @@ class CaptureSetupController(QObject, CaptureSetupApi):
         self._complete()
 
     def _fail(self, reason: str) -> None:
+        """Reset to the safe mss fallback whenever the probe fails, crashes, or times out."""
         log.warning("Capture setup failed (%s); falling back to mss", reason)
         self.active = False
         self.config.mode.set("mss")

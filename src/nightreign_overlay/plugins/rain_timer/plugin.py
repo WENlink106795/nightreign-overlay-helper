@@ -192,21 +192,22 @@ class RainTimerPlugin(Plugin):
         )
         if result is None:
             return
-        debug_image = crop_rgb(event.image, region)
         debug = self.ctx.services.get(DebugImageApi)
-        if debug_image is not None and debug is not None:
-            debug.save(
-                "rain_timer_hp_color",
-                debug_image,
-                {
-                    "in_rain": result.in_rain,
-                    "not_in_rain_ratio": result.not_in_rain_ratio,
-                    "in_rain_ratio": result.in_rain_ratio,
-                    "seconds": result.seconds,
-                    "region": region,
-                },
-                cooldown_seconds=600,
-            )
+        if debug is not None:
+            debug_image = crop_rgb(event.image, region)
+            if debug_image is not None:
+                debug.save(
+                    "rain_timer_hp_color",
+                    debug_image,
+                    {
+                        "in_rain": result.in_rain,
+                        "not_in_rain_ratio": result.not_in_rain_ratio,
+                        "in_rain_ratio": result.in_rain_ratio,
+                        "seconds": result.seconds,
+                        "region": region,
+                    },
+                    cooldown_seconds=600,
+                )
         self.ctx.log.debug(
             "RainDetector: cost: %.3fs, not_in_rain_ratio=%.3f, in_rain_ratio=%.3f",
             result.seconds,

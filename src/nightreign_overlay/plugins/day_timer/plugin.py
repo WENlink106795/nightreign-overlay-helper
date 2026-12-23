@@ -337,15 +337,16 @@ class DayTimerPlugin(Plugin):
         )
         if result is None:
             return
-        debug_image = crop_rgb(event.image, region)
         debug = self.ctx.services.get(DebugImageApi)
-        if debug_image is not None and debug is not None:
-            debug.save(
-                "day_timer_dayx",
-                debug_image,
-                {"day": result.day, "scores": result.scores, "seconds": result.seconds, "region": region},
-                cooldown_seconds=600,
-            )
+        if debug is not None:
+            debug_image = crop_rgb(event.image, region)
+            if debug_image is not None:
+                debug.save(
+                    "day_timer_dayx",
+                    debug_image,
+                    {"day": result.day, "scores": result.scores, "seconds": result.seconds, "region": region},
+                    cooldown_seconds=600,
+                )
         self.ctx.log.debug(
             "detect dayx time: %.3fs lang: %s score: %.2f, %.2f, %.2f",
             result.seconds,

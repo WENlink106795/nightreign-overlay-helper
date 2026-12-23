@@ -9,6 +9,11 @@ import numpy as np
 def material_features(image: np.ndarray) -> np.ndarray | None:
     """Normalize illumination against coloured fill and neighbouring scene rows."""
     rgb = cv2.resize(image, (image.shape[1], 24), interpolation=cv2.INTER_AREA).astype(np.float32)
+    return material_features_from_resized(rgb)
+
+
+def material_features_from_resized(rgb: np.ndarray) -> np.ndarray | None:
+    """Compute column features from an image already resized to 24 float32 rows."""
     gray, color = rgb.mean(axis=2), np.ptp(rgb, axis=2)
     body_color = np.median(color[8:16], axis=0)
     threshold = max(12, 0.5 * float(np.quantile(body_color[4:32], 0.75)))

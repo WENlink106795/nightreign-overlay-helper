@@ -40,6 +40,9 @@ class DayDetector:
         self._template_dir = template_dir
         self._language: str | None = None
         self._templates: _DayTemplates | None = None
+        self._last_key: tuple[QRect, str, bool] | None = None
+        self._last_crop: np.ndarray | None = None
+        self._last_scores: tuple[float, float, float] | None = None
 
     def _templates_for(self, language: str) -> _DayTemplates | None:
         if language not in LANGUAGES:
@@ -49,6 +52,7 @@ class DayDetector:
 
         # Cache failed loads too: a missing resource should not trigger disk reads on every frame.
         self._language, self._templates = language, None
+        self._last_key = self._last_crop = self._last_scores = None
         masks = []
         for day in range(1, 4):
             try:
@@ -78,22 +82,98 @@ class DayDetector:
             return None
         started = time.perf_counter()
         center_x = region.x() + region.width() // 2
-        scores = []
-        for scaled_masks, ratio in zip(templates.scaled_masks, templates.width_ratios, strict=True):
-            width = int(region.width() * ratio)
-            day_region = QRect(center_x - width // 2, region.y(), width, region.height())
+        day_regions = tuple(
+            QRect(
+                center_x - int(region.width() * ratio) // 2,
+                region.y(),
+                int(region.width() * ratio),
+                region.height(),
+            )
+            for ratio in templates.width_ratios
+        )
+        widest_left = min(rect.x() for rect in day_regions)
+        widest_right = max(rect.x() + rect.width() for rect in day_regions)
+        widest_region = QRect(widest_left, region.y(), widest_right - widest_left, region.height())
+        frame_bounds = frame.rect().translated(frame.offset())
+
+        if frame_bounds.contains(widest_region):
+            scores = self._detect_unified(frame, region, widest_region, day_regions, templates, language, hdr)
+        else:
+            self._last_key = self._last_crop = self._last_scores = None
+            scores = self._detect_clipped(frame, day_regions, templates, hdr)
+
+        # Legacy order: the first day under the threshold wins.
+        day = next((index for index, score in enumerate(scores, 1) if score < threshold), None)
+        return DayDetectResult(day, scores, time.perf_counter() - started)
+
+    def _detect_unified(
+        self,
+        frame: QImage,
+        region: QRect,
+        widest_region: QRect,
+        day_regions: tuple[QRect, ...],
+        templates: _DayTemplates,
+        language: str,
+        hdr: bool,
+    ) -> tuple[float, float, float]:
+        """Crop the widest DAY union once, reuse cached scores on static ROIs, and slice sub-crops."""
+        widest = crop_rgb(frame, widest_region)
+        if widest is None:
+            self._last_key = self._last_crop = self._last_scores = None
+            return (float("inf"), float("inf"), float("inf"))
+        cache_key = (QRect(region), language, hdr)
+        if (
+            cache_key == self._last_key
+            and self._last_crop is not None
+            and self._last_scores is not None
+            and np.array_equal(widest, self._last_crop)
+        ):
+            return self._last_scores
+
+        self._last_key = cache_key
+        self._last_crop = widest.copy()
+        processed = hdr_to_sdr(widest) if hdr else widest
+        no_white_possible = processed.shape[0] > TEMPLATE_HEIGHT and int(processed.max()) < 200
+        scores: list[float] = []
+        for scaled_masks, day_region in zip(templates.scaled_masks, day_regions, strict=True):
+            if day_region.isEmpty():
+                scores.append(float("inf"))
+                continue
+            if no_white_possible:
+                resized_width = max(1, int(day_region.width() * TEMPLATE_HEIGHT / processed.shape[0]))
+                fits = any(
+                    mask.shape[0] <= TEMPLATE_HEIGHT and mask.shape[1] <= resized_width
+                    for mask in scaled_masks
+                )
+                scores.append(1.0 if fits else float("inf"))
+                continue
+            offset_x = day_region.x() - widest_region.x()
+            sub = processed[:, offset_x : offset_x + day_region.width()]
+            # Normalizing to the template height also keeps an accidental full-screen selection from
+            # stalling the GUI thread with a native-resolution match.
+            scores.append(_match_mask(_white_mask(resize_to_height(sub, TEMPLATE_HEIGHT)), scaled_masks))
+        result = (scores[0], scores[1], scores[2])
+        self._last_scores = result
+        return result
+
+    @staticmethod
+    def _detect_clipped(
+        frame: QImage,
+        day_regions: tuple[QRect, ...],
+        templates: _DayTemplates,
+        hdr: bool,
+    ) -> tuple[float, float, float]:
+        """Fallback path when wider DAY II/III regions extend outside the frame bounds."""
+        scores: list[float] = []
+        for scaled_masks, day_region in zip(templates.scaled_masks, day_regions, strict=True):
             image = crop_rgb(frame, day_region)
             if image is None:
                 scores.append(float("inf"))
                 continue
             if hdr:
                 image = hdr_to_sdr(image)
-            # Normalizing to the template height also keeps an accidental full-screen selection from
-            # stalling the GUI thread with a native-resolution match.
             scores.append(_match_mask(_white_mask(resize_to_height(image, TEMPLATE_HEIGHT)), scaled_masks))
-        # Legacy order: the first day under the threshold wins.
-        day = next((index for index, score in enumerate(scores, 1) if score < threshold), None)
-        return DayDetectResult(day, (scores[0], scores[1], scores[2]), time.perf_counter() - started)
+        return (scores[0], scores[1], scores[2])
 
 
 def _white_mask(image: np.ndarray) -> np.ndarray:

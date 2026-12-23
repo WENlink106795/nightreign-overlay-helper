@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 
+import numpy as np
 from PyQt6.QtCore import QRect, QTimer
 from PyQt6.QtWidgets import QWidget
 from qfluentwidgets import FluentIcon
@@ -98,6 +99,9 @@ class ArtTimerPlugin(Plugin):
         self._undertaker_audio_started: float | None = None
         self._undertaker_active = False
         self._undertaker_stream = False
+        self._undertaker_last_hdr: bool | None = None
+        self._undertaker_last_crop: np.ndarray | None = None
+        self._undertaker_last_ratio: float | None = None
         self.config.undertaker_enabled.valueChanged.connect(self._set_undertaker_enabled)
         self._calibrating = False
         self._detect_generation = 0
@@ -173,6 +177,9 @@ class ArtTimerPlugin(Plugin):
         self._undertaker_active = False
         self._undertaker_started = None
         self._undertaker_audio_started = None
+        self._undertaker_last_hdr = None
+        self._undertaker_last_crop = None
+        self._undertaker_last_ratio = None
         self._update_timer()
 
     def _on_undertaker_frame(self, frame: FrameCaptured) -> None:
@@ -182,16 +189,33 @@ class ArtTimerPlugin(Plugin):
         image = crop_rgb(frame.image, region) if region is not None else None
         if image is None:
             return
-        if frame.hdr:
-            image = hdr_to_sdr(image)
-        active = pink_ratio(image) >= self.config.undertaker_pink_percent.value / 100
+        if (
+            self._undertaker_last_hdr == frame.hdr
+            and self._undertaker_last_crop is not None
+            and self._undertaker_last_ratio is not None
+            and image.shape == self._undertaker_last_crop.shape
+            and np.array_equal(image, self._undertaker_last_crop)
+        ):
+            ratio = self._undertaker_last_ratio
+        else:
+            processed = hdr_to_sdr(image) if frame.hdr else image
+            ratio = pink_ratio(processed)
+            self._undertaker_last_hdr = frame.hdr
+            self._undertaker_last_crop = image
+            self._undertaker_last_ratio = ratio
+        active = ratio >= self.config.undertaker_pink_percent.value / 100
         if active and not self._undertaker_active and self._undertaker_started is None:
             self._undertaker_started = time.monotonic()
             self._undertaker_audio_started = self._undertaker_started
             self.ctx.log.info("Undertaker extra art activated")
         # Inactive rearms edge detection but never cancels a running countdown.
         self._undertaker_active = active
-        self._update_timer()
+        if (
+            self._undertaker_started is not None
+            or self._art_type is not None
+            or self._undertaker_audio_started is not None
+        ):
+            self._update_timer()
 
     def _update_undertaker_timer(self) -> bool:
         if self._hud is None or self._undertaker_started is None:
@@ -242,20 +266,21 @@ class ArtTimerPlugin(Plugin):
             else None
         )
         if result is not None:
-            debug_image = crop_rgb(frame.image, region) if frame is not None else None
             debug = self.ctx.services.get(DebugImageApi)
-            if debug_image is not None and debug is not None:
-                debug.save(
-                    "art_timer_ultimate",
-                    debug_image,
-                    {
-                        "art_type": result.art_type,
-                        "best_score": result.best_score,
-                        "scores": result.scores,
-                        "region": region,
-                    },
-                    cooldown_seconds=600,
-                )
+            if debug is not None and frame is not None:
+                debug_image = crop_rgb(frame.image, region)
+                if debug_image is not None:
+                    debug.save(
+                        "art_timer_ultimate",
+                        debug_image,
+                        {
+                            "art_type": result.art_type,
+                            "best_score": result.best_score,
+                            "scores": result.scores,
+                            "region": region,
+                        },
+                        cooldown_seconds=600,
+                    )
             for art_type, score in result.scores.items():
                 self.ctx.log.info("Art type: %s, score: %.4f", art_type, score)
             if result.art_type is not None:

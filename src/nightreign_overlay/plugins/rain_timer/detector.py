@@ -32,6 +32,13 @@ class RainDetectResult:
     seconds: float
 
 
+_LAST_RAIN_CACHE: tuple[tuple, np.ndarray, tuple[float, float]] | None = None
+
+
+def _color_key(pair: tuple[Hls, Hls]) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    return (tuple(pair[0]), tuple(pair[1]))
+
+
 def detect_rain(
     frame: QImage,
     region: QRect,
@@ -45,14 +52,26 @@ def detect_rain(
 
     The colour sample keeps the raw (non tone-mapped) pixels even with HDR processing, like the legacy app.
     """
+    global _LAST_RAIN_CACHE
     started = time.perf_counter()
     image = crop_rgb(frame, region)
     if image is None:
         return None
-    hls = cv2.cvtColor(image, cv2.COLOR_RGB2HLS)
-    total = hls.shape[0] * hls.shape[1]
-    not_in_rain_ratio = _pixel_count(hls, *not_in_rain, tolerance) / total
-    in_rain_ratio = _pixel_count(hls, *in_rain, tolerance) / total
+    params_key = (_color_key(not_in_rain), _color_key(in_rain), tuple(tolerance))
+    cached = _LAST_RAIN_CACHE
+    if (
+        cached is not None
+        and cached[0] == params_key
+        and cached[1].shape == image.shape
+        and np.array_equal(cached[1], image)
+    ):
+        not_in_rain_ratio, in_rain_ratio = cached[2]
+    else:
+        hls = cv2.cvtColor(image, cv2.COLOR_RGB2HLS)
+        total = hls.shape[0] * hls.shape[1]
+        not_in_rain_ratio = _pixel_count(hls, *not_in_rain, tolerance) / total
+        in_rain_ratio = _pixel_count(hls, *in_rain, tolerance) / total
+        _LAST_RAIN_CACHE = (params_key, image.copy(), (not_in_rain_ratio, in_rain_ratio))
     result: bool | None = None
     if in_rain_ratio >= max_ratio and not_in_rain_ratio <= min_ratio:
         result = True
@@ -80,4 +99,4 @@ def hls_to_rgb(hls: Hls) -> tuple[int, int, int]:
 def _pixel_count(hls: np.ndarray, first: Hls, second: Hls, tolerance: Hls) -> int:
     lower = np.minimum(first, second) - np.asarray(tolerance)
     upper = np.maximum(first, second) + np.asarray(tolerance)
-    return int(np.count_nonzero(cv2.inRange(hls, lower, upper)))
+    return cv2.countNonZero(cv2.inRange(hls, lower, upper))

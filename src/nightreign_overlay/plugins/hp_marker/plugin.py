@@ -34,6 +34,8 @@ from nightreign_overlay.ui.overlay import OverlayConfig, OverlayManager
 _REGION_KEY = "hp_marker.hpbar_region"
 _CALIBRATE = "hp_marker.calibrate_region"
 _REGION_COLOR = "#eb3b3b"
+# Match MaterialHpDetector's 5-frame voting window before skipping static frames.
+_STATIC_SETTLE_FRAMES = 5
 
 
 @dataclass(frozen=True)
@@ -83,6 +85,9 @@ class HpMarkerPlugin(Plugin):
         self._generation = 0
         self._region: QRect | None = None
         self._worker_generation: int | None = None
+        self._last_crop_key: tuple[int, QRect, QRect, HpDetectionSettings] | None = None
+        self._last_crop_image: np.ndarray | None = None
+        self._unchanged_streak = 0
         self._completed.connect(self._on_completed, Qt.ConnectionType.QueuedConnection)
 
     def on_activate(self) -> None:
@@ -110,9 +115,15 @@ class HpMarkerPlugin(Plugin):
         self._generation += 1
         self._overlay = None
 
+    def _clear_crop_cache(self) -> None:
+        self._last_crop_key = None
+        self._last_crop_image = None
+        self._unchanged_streak = 0
+
     def _stop_worker(self) -> None:
         self._active = False
         self._generation += 1
+        self._clear_crop_cache()
         if self._executor is not None:
             self._executor.shutdown(wait=True, cancel_futures=True)
         self._executor = self._detector = self._pending = None
@@ -124,6 +135,7 @@ class HpMarkerPlugin(Plugin):
         if region != self._region:
             self._region = QRect(region) if region is not None else None
             self._generation += 1
+            self._clear_crop_cache()
             if region is None and self._overlay is not None:
                 self._overlay.hide_overlay()
         if region is None or self._pending is not None:
@@ -144,6 +156,19 @@ class HpMarkerPlugin(Plugin):
         image = crop_rgb(frame.image, expanded)
         if image is None:
             return
+        crop_key = (self._generation, QRect(region), expanded, settings)
+        if (
+            crop_key == self._last_crop_key
+            and self._last_crop_image is not None
+            and np.array_equal(image, self._last_crop_image)
+        ):
+            self._unchanged_streak += 1
+            if self._unchanged_streak >= _STATIC_SETTLE_FRAMES:
+                return
+        else:
+            self._last_crop_key = crop_key
+            self._last_crop_image = image
+            self._unchanged_streak = 0
         job = _Job(self._generation, QRect(region), image, settings, expanded)
         self._pending = job
         future = self._executor.submit(self._run_job, job)

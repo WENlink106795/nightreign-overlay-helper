@@ -26,22 +26,48 @@ class ArtDetectResult:
     scores: dict[str, float]
 
 
+_SCALED_TEMPLATE_CACHE: dict[Path, dict[str, tuple[tuple[np.ndarray, np.ndarray, float], ...]]] = {}
+
+
+def _load_scaled_templates(
+    icon_dir: Path,
+) -> dict[str, tuple[tuple[np.ndarray, np.ndarray, float], ...]]:
+    """Preload and pre-scale masked art templates once per icon directory."""
+    key = icon_dir.resolve()
+    cached = _SCALED_TEMPLATE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    templates: dict[str, tuple[tuple[np.ndarray, np.ndarray, float], ...]] = {}
+    for art_type in ART_TYPES:
+        try:
+            image = read_cv2_image(icon_dir / f"{art_type}.png", cv2.IMREAD_UNCHANGED)
+        except OSError:
+            continue
+        if image.ndim != 3 or image.shape[2] != 4:
+            continue
+        rgba = cv2.cvtColor(resize_to_height(image, STANDARD_SIZE), cv2.COLOR_BGRA2RGBA)
+        # Only the icon centre is matched; the binarized alpha ignores the transparent background.
+        height, width = rgba.shape[:2]
+        center = rgba[height // 4 : height * 3 // 4, width // 4 : width * 3 // 4]
+        _, mask = cv2.threshold(center[:, :, 3], 127, 255, cv2.THRESH_BINARY)
+        template_rgb = np.ascontiguousarray(center[:, :, :3])
+        scaled: list[tuple[np.ndarray, np.ndarray, float]] = []
+        for scale in _SCALES:
+            size = (int(template_rgb.shape[1] * scale), int(template_rgb.shape[0] * scale))
+            resized = cv2.resize(template_rgb, size)
+            resized_mask = cv2.resize(mask, size)
+            # The mask is ignored by TM_SQDIFF_NORMED, so normalize masked TM_SQDIFF by active channels.
+            active = max(1, cv2.countNonZero(resized_mask) * resized.shape[2])
+            scaled.append((resized, resized_mask, active * 255.0 * 255.0))
+        templates[art_type] = tuple(scaled)
+    if len(templates) == len(ART_TYPES):
+        _SCALED_TEMPLATE_CACHE[key] = templates
+    return templates
+
+
 class ArtDetector:
     def __init__(self, icon_dir: Path) -> None:
-        self._templates: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-        for art_type in ART_TYPES:
-            try:
-                image = read_cv2_image(icon_dir / f"{art_type}.png", cv2.IMREAD_UNCHANGED)
-            except OSError:
-                continue
-            if image.ndim != 3 or image.shape[2] != 4:
-                continue
-            rgba = cv2.cvtColor(resize_to_height(image, STANDARD_SIZE), cv2.COLOR_BGRA2RGBA)
-            # Only the icon centre is matched; the binarized alpha ignores the transparent background.
-            height, width = rgba.shape[:2]
-            center = rgba[height // 4 : height * 3 // 4, width // 4 : width * 3 // 4]
-            _, mask = cv2.threshold(center[:, :, 3], 127, 255, cv2.THRESH_BINARY)
-            self._templates[art_type] = (np.ascontiguousarray(center[:, :, :3]), mask)
+        self._templates = _load_scaled_templates(icon_dir)
 
     def missing(self) -> list[str]:
         return [art_type for art_type in ART_TYPES if art_type not in self._templates]
@@ -55,7 +81,7 @@ class ArtDetector:
         if hdr:
             image = hdr_to_sdr(image)
         image = resize_to_height(image, STANDARD_SIZE)
-        scores = {art_type: _match(image, *template) for art_type, template in self._templates.items()}
+        scores = {art_type: _match(image, scaled) for art_type, scaled in self._templates.items()}
         best_type, best_score = None, 1.0
         for art_type, score in scores.items():
             if score < best_score:
@@ -63,17 +89,12 @@ class ArtDetector:
         return ArtDetectResult(best_type if best_score < threshold else None, best_score, scores)
 
 
-def _match(image: np.ndarray, template: np.ndarray, mask: np.ndarray) -> float:
+def _match(image: np.ndarray, scaled_templates: tuple[tuple[np.ndarray, np.ndarray, float], ...]) -> float:
     best = float("inf")
-    for scale in _SCALES:
-        size = (int(template.shape[1] * scale), int(template.shape[0] * scale))
-        resized = cv2.resize(template, size)
-        if resized.shape[0] > image.shape[0] or resized.shape[1] > image.shape[1]:
+    height, width = image.shape[:2]
+    for resized, resized_mask, denominator in scaled_templates:
+        if resized.shape[0] > height or resized.shape[1] > width:
             continue
-        # The mask is ignored by TM_SQDIFF_NORMED, so the legacy code normalizes masked TM_SQDIFF by the
-        # active pixel count instead; the result stays comparable to the normalized score scale.
-        resized_mask = cv2.resize(mask, size)
         result = cv2.matchTemplate(image, resized, cv2.TM_SQDIFF, mask=resized_mask)
-        active = max(1, np.count_nonzero(resized_mask) * resized.shape[2])
-        best = min(best, float(result.min()) / (active * 255.0 * 255.0))
+        best = min(best, float(result.min()) / denominator)
     return best

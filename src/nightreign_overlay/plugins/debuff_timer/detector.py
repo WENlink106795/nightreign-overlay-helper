@@ -21,31 +21,54 @@ class Detection:
     icon_rect: tuple[int, int, int, int] | None = None
 
 
+_TEMPLATE_CACHE: dict[
+    Path, tuple[tuple[np.ndarray, ...], tuple[np.ndarray, ...], tuple[tuple[int, int], ...]]
+] = {}
+
+
+def _load_templates(
+    icons: Path,
+) -> tuple[tuple[np.ndarray, ...], tuple[np.ndarray, ...], tuple[tuple[int, int], ...]]:
+    """Load, resize, and high-pass filter condition icons once per directory path."""
+    key = icons.resolve()
+    cached = _TEMPLATE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    references = []
+    for path in sorted(icons.glob("*.png")):
+        data = cv2.imdecode(np.frombuffer(path.read_bytes(), np.uint8), cv2.IMREAD_UNCHANGED)
+        if data is None:
+            raise ValueError(f"Invalid icon: {path}")
+        references.append(cv2.cvtColor(data[..., :3], cv2.COLOR_BGR2GRAY))
+    if not references:
+        raise ValueError("No condition icon templates")
+    templates: list[np.ndarray] = []
+    details: list[np.ndarray] = []
+    geometry: list[tuple[int, int]] = []
+    # Try the expected icon size across all types before less common scales.
+    for size in (22, 24, 20, 26, 28):
+        # References exclude three pixels on each side of the original
+        # 43px icon. Preserve the outer geometry for bar alignment.
+        inner_size = round(size * 37 / 43)
+        inset = (size - inner_size) // 2
+        for gray in references:
+            resized = cv2.resize(gray, (inner_size, inner_size), interpolation=cv2.INTER_AREA)
+            templates.append(resized)
+            details.append(DebuffDetector._highpass(resized)[2:-2, 2:-2].copy())
+            geometry.append((size, inset))
+    bundle = (tuple(templates), tuple(details), tuple(geometry))
+    _TEMPLATE_CACHE[key] = bundle
+    return bundle
+
+
 class DebuffDetector:
     def __init__(self, icons: Path = _DEFAULT_ICONS) -> None:
-        references = []
-        for path in sorted(icons.glob("*.png")):
-            data = cv2.imdecode(np.frombuffer(path.read_bytes(), np.uint8), cv2.IMREAD_UNCHANGED)
-            if data is None:
-                raise ValueError(f"Invalid icon: {path}")
-            references.append(cv2.cvtColor(data[..., :3], cv2.COLOR_BGR2GRAY))
-        if not references:
-            raise ValueError("No condition icon templates")
-        self.templates = []
-        self._details = []
-        self._geometry = []
-        # Try the expected icon size across all types before less common scales.
-        for size in (22, 24, 20, 26, 28):
-            # References exclude three pixels on each side of the original
-            # 43px icon. Preserve the outer geometry for bar alignment.
-            inner_size = round(size * 37 / 43)
-            inset = (size - inner_size) // 2
-            for gray in references:
-                self.templates.append(
-                    cv2.resize(gray, (inner_size, inner_size), interpolation=cv2.INTER_AREA)
-                )
-                self._details.append(self._highpass(self.templates[-1])[2:-2, 2:-2].copy())
-                self._geometry.append((size, inset))
+        templates, details, geometry = _load_templates(icons)
+        self.templates = list(templates)
+        self._details = list(details)
+        self._geometry = list(geometry)
+        self._last_rgb: np.ndarray | None = None
+        self._last_result: Detection | None = None
 
     @staticmethod
     def _highpass(gray: np.ndarray) -> np.ndarray:
@@ -82,15 +105,23 @@ class DebuffDetector:
     def detect(self, rgb: np.ndarray) -> Detection:
         if rgb.dtype != np.uint8 or rgb.ndim != 3 or rgb.shape[2] != 3 or min(rgb.shape[:2]) < 32:
             raise ValueError("Expected a uint8 RGB meter region at least 32 pixels wide/high")
+        if (
+            self._last_rgb is not None
+            and self._last_result is not None
+            and rgb.shape == self._last_rgb.shape
+            and np.array_equal(rgb, self._last_rgb)
+        ):
+            return self._last_result
         small = cv2.resize(rgb, _NORMALIZED_SIZE, interpolation=cv2.INTER_AREA)
         gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
-        floating = gray.astype(np.float32)
+        search_area = np.ascontiguousarray(gray[:, :135])
+        floating: np.ndarray | None = None
         best_bar = 0.0
         best_icon = 0.0
         for template, reference_detail, (size, inset) in zip(
             self.templates, self._details, self._geometry, strict=True
         ):
-            scores = cv2.matchTemplate(gray[:, :135], template, cv2.TM_CCOEFF_NORMED)
+            scores = cv2.matchTemplate(search_area, template, cv2.TM_CCOEFF_NORMED)
             _, score, _, (x, y) = cv2.minMaxLoc(scores)
             best_icon = max(best_icon, score)
             if score >= 0.80:
@@ -112,12 +143,20 @@ class DebuffDetector:
                     continue
                 x -= inset
                 y -= inset
+                if floating is None:
+                    floating = gray.astype(np.float32)
                 bar = self._bar_score(floating, x, y, size)
                 best_bar = max(best_bar, bar)
                 if bar < 0.42:
                     continue
                 sx, sy = rgb.shape[1] / 225, rgb.shape[0] / 160
-                return Detection(
+                result = Detection(
                     True, score, bar, (round(x * sx), round(y * sy), round(size * sx), round(size * sy))
                 )
-        return Detection(False, best_icon, best_bar)
+                self._last_rgb = rgb.copy()
+                self._last_result = result
+                return result
+        result = Detection(False, best_icon, best_bar)
+        self._last_rgb = rgb.copy()
+        self._last_result = result
+        return result

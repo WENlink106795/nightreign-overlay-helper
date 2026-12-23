@@ -9,7 +9,10 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from nightreign_overlay.plugins.hp_marker.material_features import cap_features, material_features
+from nightreign_overlay.plugins.hp_marker.material_features import (
+    cap_features,
+    material_features_from_resized,
+)
 
 
 @dataclass(frozen=True)
@@ -58,19 +61,23 @@ def _section(image: np.ndarray, scanline_y: int | None) -> tuple[int, int] | Non
 
 def _outside_support(image: np.ndarray, top: int, bottom: int, outer: int) -> float:
     """A damage cap cannot end the rectangle while slot/paint continues after it."""
-    gray = image.astype(np.float32).mean(axis=2)
-    color = np.median(np.ptp(image.astype(np.float32), axis=2)[top:bottom], axis=0)
+    y0 = max(0, top - 3)
+    y1 = min(image.shape[0], bottom + 3)
+    window = image[y0:y1].astype(np.float32)
+    gray = window.mean(axis=2)
+    band_top, band_bottom = top - y0, bottom - y0
+    color = np.median(np.ptp(window[band_top:band_bottom], axis=2), axis=0)
     threshold = max(12, 0.5 * float(np.quantile(color[4:32], 0.75)))
     columns = np.flatnonzero(color[4:50] > threshold) + 4
     if len(columns) < 4:
         return 1
-    band = gray[top:bottom]
+    band = gray[band_top:band_bottom]
     reference = np.median(band[:, columns], axis=1)
     shape = reference - reference.mean()
     centered = band - band.mean(axis=0)
     coefficient = (shape[:, None] * centered).sum(axis=0) / max(1, float((shape * shape).sum()))
     residual = np.sqrt(np.mean((centered - shape[:, None] * coefficient) ** 2, axis=0))
-    outside = (gray[max(0, top - 3) : top - 1].mean(axis=0) + gray[bottom + 1 : bottom + 3].mean(axis=0)) / 2
+    outside = (gray[: band_top - 1].mean(axis=0) + gray[band_bottom + 1 : band_bottom + 3].mean(axis=0)) / 2
     darkening = (outside - band.mean(axis=0)) / np.maximum(20, outside)
     supported = ((coefficient > 0.5) & (residual < 0.5 * max(10, float(np.std(reference))))) | (
         darkening > 0.22
@@ -90,6 +97,7 @@ class MaterialModel:
         options.inter_op_num_threads = 1
         # Capture frames are spaced apart; keep parallel inference without polling between jobs.
         options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        options.add_session_config_entry("session.inter_op.allow_spinning", "0")
         root = Path(__file__).with_name("data") if model_dir is None else model_dir
         self._material = ort.InferenceSession(
             str(root / "material_v1.onnx"), sess_options=options, providers=["CPUExecutionProvider"]
@@ -99,7 +107,8 @@ class MaterialModel:
         )
 
     def estimate(self, image: np.ndarray) -> tuple[int, int] | None:
-        features = material_features(image)
+        band = cv2.resize(image, (image.shape[1], 24), interpolation=cv2.INTER_AREA).astype(np.float32)
+        features = material_features_from_resized(band)
         if features is None:
             return None
         probabilities = self._material.run(["probabilities"], {"X": features})[0]
@@ -107,19 +116,17 @@ class MaterialModel:
         usable = np.r_[0, np.cumsum(log[:, 0] - log[:, 2])]
         gray = np.r_[0, np.cumsum(log[:, 1] - log[:, 2])]
         # Maximize usable[0:U] + optional gray[U:T] + background[T:].
-        # Suffix maxima solve all (U,T) pairs in linear time. No length prior.
-        suffix = gray.copy()
-        positions = np.arange(len(gray))
-        for index in range(len(gray) - 2, -1, -1):
-            if suffix[index + 1] > suffix[index]:
-                suffix[index], positions[index] = suffix[index + 1], positions[index + 1]
+        # Suffix maxima solve all (U,T) pairs in linear time (ties keep the leftmost index).
+        suffix = np.maximum.accumulate(gray[::-1])[::-1]
+        count = len(gray)
+        rev_indices = np.where((gray == suffix)[::-1], np.arange(count - 1, -1, -1), count)
+        positions = np.minimum.accumulate(rev_indices)[::-1]
         score = usable - gray + suffix
         score[:40], score[-20:] = -np.inf, -np.inf
         boundary = int(score.argmax())
         outer = int(positions[boundary])
         if outer >= len(features) - 20:
             return None
-        band = cv2.resize(image, (image.shape[1], 24), interpolation=cv2.INTER_AREA).astype(np.float32)
         luminance = band[8:16].mean(axis=(0, 2))
         smooth = (np.roll(luminance, 1) + luminance + np.roll(luminance, -1)) / 3
         ridge = luminance - np.maximum(np.roll(smooth, 3), np.roll(smooth, -3))
@@ -156,11 +163,8 @@ def _normalized(
     source_top = center - half
     source_height = max(1, int(np.ceil(height)))
     source_top_i = int(np.floor(source_top))
-    source = np.empty((source_height, image.shape[1], image.shape[2]), dtype=image.dtype)
-    for row in range(source_height):
-        source_row = np.clip(source_top_i + row, 0, image.shape[0] - 1)
-        source[row] = image[source_row]
-    return source
+    rows = np.clip(np.arange(source_top_i, source_top_i + source_height), 0, image.shape[0] - 1)
+    return image[rows]
 
 
 def estimate_material_boundary(
@@ -214,6 +218,9 @@ class MaterialHpDetector:
         self._scanline_y: int | None = None
         self._bar_height: int | None = None
         self._recent: deque[int | None] = deque(maxlen=5)
+        self._last_image: np.ndarray | None = None
+        self._last_raw_result: MaterialBoundary | None = None
+        self._has_last_raw = False
 
     def detect(
         self, image: np.ndarray, *, scanline_y: int | None = None, bar_height: int | None = None
@@ -223,13 +230,25 @@ class MaterialHpDetector:
             self._shape, self._scanline_y = image.shape, scanline_y
             self._bar_height = bar_height
         self._recent.append(None)
-        section = _section(image, scanline_y)
-        if section is None:
-            self._recent.clear()
-            return None
-        if self._model is None:
-            self._model = MaterialModel()
-        result = _estimate_in_section(image, section, scanline_y, bar_height, self._model)
+        if self._has_last_raw and self._last_image is not None and np.array_equal(image, self._last_image):
+            result = self._last_raw_result
+            if result is None:
+                self._recent.clear()
+                return None
+        else:
+            section = _section(image, scanline_y)
+            if section is None:
+                self._last_image = image.copy()
+                self._last_raw_result = None
+                self._has_last_raw = True
+                self._recent.clear()
+                return None
+            if self._model is None:
+                self._model = MaterialModel()
+            result = _estimate_in_section(image, section, scanline_y, bar_height, self._model)
+            self._last_image = image.copy()
+            self._last_raw_result = result
+            self._has_last_raw = True
         if result is not None and result.usable is not None:
             self._recent[-1] = result.usable
             votes = [value for value in self._recent if value is not None and abs(value - result.usable) <= 3]

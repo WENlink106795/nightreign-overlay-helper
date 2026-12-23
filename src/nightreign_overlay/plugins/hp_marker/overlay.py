@@ -49,6 +49,7 @@ class HpMarkerOverlay(OverlayWindow):
     ) -> None:
         self._config = config
         self._region: QRect | None = None
+        self._last_layout: tuple[int, int, int, int, int, tuple[int, int, int], str] | None = None
         super().__init__(manager, window, title, QSize(10, 7))
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.lines = [_WedgeMarker(self) for _ in range(3)]
@@ -91,16 +92,20 @@ class HpMarkerOverlay(OverlayWindow):
         size = self._config.marker_size.value / 100
         line_height = max(1, int(self._config.line_height.value * size))
         line_width = max(1, int(self._config.line_width.value * size))
-        self.setFixedSize(width, line_height)
-        self._move_to(QPoint(x, y - line_height))
         positions = (
             int(width * self._config.hpbar_low_hp_marker.value) - line_width // 2,
             int(width * self._config.hpbar_high_hp_marker.value) - line_width // 2,
             width - line_width,
         )
-        for line, position in zip(self.lines, positions, strict=True):
-            line.setGeometry(position, 0, line_width, line_height)
-            line.set_color(self._config.marker_color.value)
+        color = self._config.marker_color.value
+        layout = (x, y, width, line_height, line_width, positions, color)
+        if layout != self._last_layout:
+            self._last_layout = layout
+            self.setFixedSize(width, line_height)
+            self._move_to(QPoint(x, y - line_height))
+            for line, position in zip(self.lines, positions, strict=True):
+                line.setGeometry(position, 0, line_width, line_height)
+                line.set_color(color)
         self.update_visibility()
 
     def dispose(self) -> None:

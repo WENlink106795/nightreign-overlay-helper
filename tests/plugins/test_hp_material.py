@@ -26,6 +26,7 @@ def test_both_material_sessions_keep_parallelism_without_idle_spinning():
         assert options.intra_op_num_threads == 2
         assert options.inter_op_num_threads == 1
         assert options.get_session_config_entry("session.intra_op.allow_spinning") == "0"
+        assert options.get_session_config_entry("session.inter_op.allow_spinning") == "0"
 
 
 def test_material_tracker_reuses_the_current_frames_section(monkeypatch):
@@ -47,6 +48,28 @@ def test_material_tracker_reuses_the_current_frames_section(monkeypatch):
     result = material.MaterialHpDetector(Model()).detect(image, scanline_y=9, bar_height=6)
     assert result == material.MaterialBoundary(6, 12, None, None)
     assert calls == [9]
+
+
+def test_material_tracker_caches_identical_frames_while_advancing_votes():
+    image = np.zeros((18, 260, 3), np.uint8)
+    image[6:12, 4:180] = (200, 30, 30)
+    calls = 0
+
+    class Model:
+        def estimate(self, _pixels):
+            nonlocal calls
+            calls += 1
+            return (180, 200)
+
+    detector = material.MaterialHpDetector(Model())
+    usables = [detector.detect(image, scanline_y=9, bar_height=6).usable for _ in range(5)]
+    assert calls == 1
+    assert usables == [None, None, 180, 180, 180]
+
+    changed = image.copy()
+    changed[6:12, 170:180] = (40, 40, 40)
+    detector.detect(changed, scanline_y=9, bar_height=6)
+    assert calls == 2
 
 
 @pytest.mark.parametrize("interval", [0, 0.05, 0.25])

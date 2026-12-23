@@ -26,18 +26,23 @@ class Teammate:
 
 def _has_hp_strip(rgb: np.ndarray, nominal_y: float) -> bool:
     """Require a thin warm strip starting at the HUD's fixed HP origin."""
-    channels = rgb.astype(np.float32)
-    warm = channels[..., 0] - channels[..., 2]
     height = rgb.shape[0]
-    for y in range(max(5, round(nominal_y - 20)), min(height - 5, round(nominal_y + 4))):
-        middle = warm[y, 74:216]
-        contrast = middle - (warm[y - 5, 74:216] + warm[y + 5, 74:216]) / 2
-        filled = (middle > 1.5) & (contrast > 1.5)
-        # A menu item or scenery patch can have a long warm edge elsewhere.
-        # Real HP starts beside the portrait, including partially depleted HP.
-        if filled[:16].mean() < 0.6:
-            continue
-        edges = np.diff(np.r_[False, filled, False].astype(np.int8))
+    y_start = max(5, round(nominal_y - 20))
+    y_end = min(height - 5, round(nominal_y + 4))
+    if y_start >= y_end:
+        return False
+    # Slice only the vertical band and HP columns before converting to float32.
+    band = rgb[y_start - 5 : y_end + 5, 74:216]
+    warm = band[..., 0].astype(np.float32) - band[..., 2].astype(np.float32)
+    middle = warm[5:-5]
+    contrast = middle - (warm[:-10] + warm[10:]) * 0.5
+    filled = (middle > 1.5) & (contrast > 1.5)
+    # A menu item or scenery patch can have a long warm edge elsewhere.
+    # Real HP starts beside the portrait, including partially depleted HP.
+    candidate_rows = np.flatnonzero(filled[:, :16].mean(axis=1) >= 0.6)
+    for row_index in candidate_rows:
+        row = filled[row_index]
+        edges = np.diff(np.r_[False, row, False].astype(np.int8))
         lengths = np.flatnonzero(edges == -1) - np.flatnonzero(edges == 1)
         if lengths.max(initial=0) >= 17:
             return True
@@ -93,7 +98,8 @@ def detect_rgb(rgb: np.ndarray, *, teammate_count: int = 2) -> tuple[Teammate, T
     absent = Teammate(False, False, 0, 0.0, (0.0, 0.0))
     # Faded/hidden HUD has too little usable contrast to claim a teammate.
     # Percentiles ignore isolated JPEG noise and compensate for a gray lift.
-    if float(np.percentile(rgb, 99) - np.percentile(rgb, 1)) < 22:
+    low, high = np.percentile(rgb, (1, 99))
+    if float(high - low) < 22:
         return absent, absent
     upper = _detect_row(rgb, 0)
     lower = _detect_row(rgb, 1) if teammate_count == 2 else absent

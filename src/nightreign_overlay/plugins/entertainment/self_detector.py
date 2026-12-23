@@ -15,7 +15,9 @@ _SIZE = 32
 
 
 _TEMPLATE = _make_template()
+_NEG_TEMPLATE = -_TEMPLATE
 _FIRST_TEMPLATE = _make_template(first_sector=True)
+_NEG_FIRST_TEMPLATE = -_FIRST_TEMPLATE
 _PROGRESS_TEMPLATES = tuple(
     (template, (template != 0).astype(np.uint8), template > 0, template < 0)
     for template in (-_make_template(fill_degrees=angle) for angle in (20, 45, 75, 110, 160, 210, 260, 310))
@@ -86,20 +88,20 @@ def score_rgb(rgb: np.ndarray) -> float:
     purple = channels[..., 2] - channels[..., 1]
     if float(purple.max() - purple.min()) < 8:
         return dark_score
-    purple_score = float(cv2.minMaxLoc(cv2.matchTemplate(purple, -_TEMPLATE, cv2.TM_CCOEFF_NORMED))[1])
+    purple_score = float(cv2.minMaxLoc(cv2.matchTemplate(purple, _NEG_TEMPLATE, cv2.TM_CCOEFF_NORMED))[1])
     if purple_score < THRESHOLD:
         # One/two-down rings leave other wedges dark. Match the first wedge
         # separately, retaining the center/rim/separator exclusion structure.
         purple_score = max(
             purple_score,
-            float(cv2.minMaxLoc(cv2.matchTemplate(purple, -_FIRST_TEMPLATE, cv2.TM_CCOEFF_NORMED))[1]),
+            float(cv2.minMaxLoc(cv2.matchTemplate(purple, _NEG_FIRST_TEMPLATE, cv2.TM_CCOEFF_NORMED))[1]),
         )
     # Strong highlight clipping can flatten blue chroma inside the ring.
     # In that case retain the reversed luminance structure, but require
     # appreciable violet/blue chroma so gray scenery cannot use this branch.
     filled_score = 0.0
     if purple_score < THRESHOLD and float(purple.mean()) >= 12:
-        filled_score = float(cv2.minMaxLoc(cv2.matchTemplate(gray, -_TEMPLATE, cv2.TM_CCOEFF_NORMED))[1])
+        filled_score = float(cv2.minMaxLoc(cv2.matchTemplate(gray, _NEG_TEMPLATE, cv2.TM_CCOEFF_NORMED))[1])
     score = max(dark_score, purple_score, filled_score)
     if score >= THRESHOLD:
         return score

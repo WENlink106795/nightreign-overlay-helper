@@ -15,6 +15,41 @@ from PyQt6.QtGui import QImage
 
 from nightreign_overlay.platforms.windows_processes import process_image_name, window_pid
 
+_REAL_WINDLL = getattr(ctypes, "WinDLL", None)
+_CACHED_USER32: object | None = None
+
+
+def _get_real_user32() -> object | None:
+    """Return a cached user32 handle when ctypes.WinDLL has not been monkeypatched."""
+    global _CACHED_USER32
+    if _REAL_WINDLL is None or getattr(ctypes, "WinDLL", None) is not _REAL_WINDLL:
+        return None
+    if _CACHED_USER32 is None:
+        # Configure Win32 prototypes once instead of re-loading user32 on every capture tick.
+        user32 = _REAL_WINDLL("user32", use_last_error=True)
+        user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user32.GetClientRect.restype = wintypes.BOOL
+        user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+        user32.ClientToScreen.restype = wintypes.BOOL
+        user32.IsWindow.argtypes = [wintypes.HWND]
+        user32.IsWindow.restype = wintypes.BOOL
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        user32.IsIconic.restype = wintypes.BOOL
+        user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetWindowLongW.restype = ctypes.c_long
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        set_context = getattr(user32, "SetThreadDpiAwarenessContext", None)
+        if set_context is not None:
+            set_context.argtypes = [ctypes.c_void_p]
+            set_context.restype = ctypes.c_void_p
+        _CACHED_USER32 = user32
+    return _CACHED_USER32
+
 
 class _ImageBuffer(ctypes.Structure):
     _fields_ = [
@@ -131,11 +166,13 @@ class Manager:
 
 def find_window_by_title(title: str, accept: Callable[[int], bool] | None = None) -> int | None:
     """Find the first top-level window whose title contains ``title``."""
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
-    user32.GetWindowTextLengthW.restype = ctypes.c_int
-    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-    user32.GetWindowTextW.restype = ctypes.c_int
+    user32 = _get_real_user32()
+    if user32 is None:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
     matches: list[int] = []
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -160,11 +197,13 @@ def _is_game_window(hwnd: int) -> bool:
     Querying the executable path uses limited process information, never game memory or Steam APIs.
     A browser/Steam page with the game title must not be used as a HUD reference.
     """
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    for name in ("IsWindowVisible", "IsIconic"):
-        function = getattr(user32, name)
-        function.argtypes = [wintypes.HWND]
-        function.restype = wintypes.BOOL
+    user32 = _get_real_user32()
+    if user32 is None:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        for name in ("IsWindowVisible", "IsIconic"):
+            function = getattr(user32, name)
+            function.argtypes = [wintypes.HWND]
+            function.restype = wintypes.BOOL
     if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
         return False
     pid = window_pid(hwnd)
@@ -183,13 +222,15 @@ def find_hwnd_by_process(image_name: str) -> int | None:
     target = image_name.replace("\\", "/").rsplit("/", 1)[-1].casefold()
     if not target:
         return None
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    user32.IsWindowVisible.argtypes = [wintypes.HWND]
-    user32.IsWindowVisible.restype = wintypes.BOOL
-    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
-    user32.GetWindowLongW.restype = ctypes.c_long
-    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
-    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32 = _get_real_user32()
+    if user32 is None:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetWindowLongW.restype = ctypes.c_long
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
     current_pid = os.getpid()
     matches: list[int] = []
 
@@ -245,9 +286,12 @@ class GameClientLocator:
 
 
 def window_exists(hwnd: int | None) -> bool:
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    user32.IsWindow.argtypes = [wintypes.HWND]
-    user32.IsWindow.restype = wintypes.BOOL
+    """Return whether ``hwnd`` still refers to a live Win32 window."""
+    user32 = _get_real_user32()
+    if user32 is None:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.IsWindow.argtypes = [wintypes.HWND]
+        user32.IsWindow.restype = wintypes.BOOL
     return bool(user32.IsWindow(hwnd))
 
 
@@ -259,16 +303,21 @@ def client_geometry(hwnd: int | None) -> tuple[int, int, int, int]:
     """
     if hwnd is None:
         raise RuntimeError("Capture window is not connected")
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
-    user32.GetClientRect.restype = wintypes.BOOL
-    user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
-    user32.ClientToScreen.restype = wintypes.BOOL
-    set_context = getattr(user32, "SetThreadDpiAwarenessContext", None)
+    user32 = _get_real_user32()
+    if user32 is None:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user32.GetClientRect.restype = wintypes.BOOL
+        user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+        user32.ClientToScreen.restype = wintypes.BOOL
+        set_context = getattr(user32, "SetThreadDpiAwarenessContext", None)
+        if set_context is not None:
+            set_context.argtypes = [ctypes.c_void_p]
+            set_context.restype = ctypes.c_void_p
+    else:
+        set_context = getattr(user32, "SetThreadDpiAwarenessContext", None)
     previous = None
     if set_context is not None:
-        set_context.argtypes = [ctypes.c_void_p]
-        set_context.restype = ctypes.c_void_p
         previous = set_context(ctypes.c_void_p(-4))  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
     try:
         rect = wintypes.RECT()

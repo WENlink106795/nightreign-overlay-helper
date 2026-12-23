@@ -13,9 +13,27 @@ NAMES_DIR = Path(get_data_path("i18n"))
 
 
 def rendering_translator(language: str | None = None) -> Translator:
+    """Load map-detect YAML strings for ``language`` with Chinese fallback."""
     localized = Translator(language or translator().language)
     localized.load_dir("map_detect", I18N_DIR)
     return localized
+
+
+def _merge_name_csv(names: dict[int, str], path: Path) -> None:
+    """Read non-blank ``id,name`` rows from ``path`` into ``names`` when present."""
+    if not path.exists():
+        return
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        for row in csv.DictReader(stream):
+            name = row["name"]
+            if name and name.strip():
+                names[int(row["id"])] = name
+
+
+def _load_directory_names(names: dict[int, str], directory: Path, languages: tuple[str, ...]) -> None:
+    """Overlay fallback and requested language CSVs from a single name-table directory."""
+    for code in languages:
+        _merge_name_csv(names, directory / f"{code}-names.csv")
 
 
 def load_names(
@@ -24,29 +42,14 @@ def load_names(
     *,
     game_version: str = VANILLA,
 ) -> dict[int, str]:
+    """Load localized construct/boss/terrain names with per-ID Chinese fallback."""
     names: dict[int, str] = {}
-    version_directory = directory or (NAMES_DIR / game_version)
-    directories = [version_directory] if directory else [NAMES_DIR / VANILLA]
-    for code in dict.fromkeys((FALLBACK_LANGUAGE, language)):
-        for names_directory in directories:
-            path = names_directory / f"{code}-names.csv"
-            if not path.exists():
-                continue
-            with path.open(encoding="utf-8-sig", newline="") as stream:
-                for row in csv.DictReader(stream):
-                    name = row["name"]
-                    if name and name.strip():
-                        names[int(row["id"])] = name
-            if code == FALLBACK_LANGUAGE or path.exists():
-                break
-    if directory is None and game_version != VANILLA:
-        for code in dict.fromkeys((FALLBACK_LANGUAGE, language)):
-            path = version_directory / f"{code}-names.csv"
-            if not path.exists():
-                continue
-            with path.open(encoding="utf-8-sig", newline="") as stream:
-                for row in csv.DictReader(stream):
-                    name = row["name"]
-                    if name and name.strip():
-                        names[int(row["id"])] = name
+    languages = tuple(dict.fromkeys((FALLBACK_LANGUAGE, language)))
+    # Custom directories override the bundled vanilla + version overlay lookup.
+    if directory is not None:
+        _load_directory_names(names, directory, languages)
+        return names
+    _load_directory_names(names, NAMES_DIR / VANILLA, languages)
+    if game_version != VANILLA:
+        _load_directory_names(names, NAMES_DIR / game_version, languages)
     return names

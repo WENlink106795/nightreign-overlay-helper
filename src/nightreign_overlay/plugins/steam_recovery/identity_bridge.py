@@ -94,6 +94,25 @@ def _launch_worker(path: Path, slot=None):
     return subprocess.Popen([str(path), *args], **options)
 
 
+def _is_valid_target_id(steam_id: str) -> bool:
+    """Validate SteamID64 individual account bounds before writing any worker request."""
+    return (
+        len(steam_id) == 17
+        and steam_id.isascii()
+        and steam_id.isdigit()
+        and 76561197960265728 <= int(steam_id) <= 76561202255233023
+    )
+
+
+def _is_status_fresh(value: dict) -> bool:
+    """Return True when ``updated_at`` is within the worker heartbeat freshness window."""
+    try:
+        age = (datetime.now(UTC) - datetime.fromisoformat(value["updated_at"])).total_seconds()
+    except (KeyError, ValueError, TypeError):
+        return False
+    return -5 <= age < 8
+
+
 class IdentityBridge(QObject):
     changed = pyqtSignal(object)
     recoveryStopped = pyqtSignal(str, str)
@@ -169,29 +188,12 @@ class IdentityBridge(QObject):
         return False
 
     def begin(self, steam_id) -> bool:
+        """Queue a single identity/block transaction when a compatible worker accepts work."""
         steam_id = str(steam_id)
-        if (
-            not self._requests_enabled
-            or not valid_steam_id(self.expected_account)
-            or self.expected_account == steam_id
-        ):
-            return False
-        if (
-            len(steam_id) != 17
-            or not steam_id.isascii()
-            or not steam_id.isdigit()
-            or not 76561197960265728 <= int(steam_id) <= 76561202255233023
-        ):
-            return False
-        if not self._started or self._pending is not None:
+        if not self._can_target(steam_id) or not self._started or self._pending is not None:
             return False
         self._poll()
-        if (
-            self._pending is not None
-            or not self._compatible_worker
-            or not self.status.get("accepts_begin")
-            or self.status["state"] not in {"idle", "restored", "error"}
-        ):
+        if not self._worker_accepts_begin():
             return False
         transaction = uuid.uuid4().hex
         try:
@@ -213,6 +215,24 @@ class IdentityBridge(QObject):
         # Synchronous: the matcher can capture the transaction immediately on return.
         self._set("preparing", "正在确认队友和原始通信状态", steam_id, transaction)
         return True
+
+    def _can_target(self, steam_id: str) -> bool:
+        """Verify requests are enabled, account is valid, and target is a distinct valid SteamID."""
+        return (
+            self._requests_enabled
+            and valid_steam_id(self.expected_account)
+            and self.expected_account != steam_id
+            and _is_valid_target_id(steam_id)
+        )
+
+    def _worker_accepts_begin(self) -> bool:
+        """Check whether a freshly polled compatible worker is ready for a new request."""
+        return (
+            self._pending is None
+            and self._compatible_worker
+            and bool(self.status.get("accepts_begin"))
+            and self.status["state"] in {"idle", "restored", "error"}
+        )
 
     def restore(self):
         self.hold_target = ""
@@ -318,8 +338,38 @@ class IdentityBridge(QObject):
             suffix = f" exitcode={exitcode}" if exitcode is not None else ""
             warning(f"Identity worker {reason}: helper={helper}{suffix}")
 
-    def _poll_worker(self):
+    def _poll_worker(self) -> None:
+        """Inspect stop markers, worker heartbeat, durable results, and launch/grace policy."""
         now = time.monotonic()
+        self._process_recovery_stops()
+        self._poll_reason = "status_missing"
+        self._reap_exited_worker()
+        self._compatible_worker = False
+        if self._should_idle_without_worker():
+            return
+        # Capability must be observed before writing any heartbeat. In
+        # particular, stale status may still belong to a live legacy owner;
+        # starting another process does not mean we won its singleton lock.
+        value, fresh = self._read_effective_status()
+        completion = self._consume_pending_result()
+        if fresh and value is not None:
+            if self._handle_fresh_status(value, completion, now):
+                return
+        elif self._in_worker_outage_grace(value, now):
+            # A status-file read gap is not proof of parent death or teammate
+            # departure. Keep this already verified owner's lease for 30s;
+            # no new request can use a stale capability acknowledgement.
+            self._poll_reason = "worker_outage_grace"
+            self.status["accepts_begin"] = False
+            self._renew_lease(now)
+            return
+        else:
+            self._drop_lease()
+        self._downgrade_stale_accepts_begin()
+        self._launch_worker_if_needed(now)
+
+    def _process_recovery_stops(self) -> None:
+        """Apply current-session supervisor stop files and emit one notification per target."""
         for path in self._root.glob("recovery-stopped-*.json"):
             record = _read_json(path)
             if not record or record.get("recovery_stopped") is not True:
@@ -331,46 +381,58 @@ class IdentityBridge(QObject):
                 or transaction in self._historical_stops
             ):
                 continue
-            if (
-                self._pending == transaction
-                or self.status.get("transaction") == transaction
-                or (transaction not in self._reported_stops and not self._has_work())
-            ):
-                if self._pending == transaction:
-                    self._pending = None
-                self._apply(
-                    dict(
-                        state="error",
-                        target=record.get("target", ""),
-                        transaction=transaction,
-                        diagnostic_code="recovery_stopped",
-                        message="无法正常恢复，请手动查看并解除屏蔽",
-                    )
+            self._apply_recovery_stop(record, transaction)
+
+    def _apply_recovery_stop(self, record: dict, transaction: str) -> None:
+        """Surface a stopped recovery transaction and deduplicate user notifications."""
+        matches_active = (
+            self._pending == transaction
+            or self.status.get("transaction") == transaction
+            or (transaction not in self._reported_stops and not self._has_work())
+        )
+        if matches_active:
+            if self._pending == transaction:
+                self._pending = None
+            self._apply(
+                dict(
+                    state="error",
+                    target=record.get("target", ""),
+                    transaction=transaction,
+                    diagnostic_code="recovery_stopped",
+                    message="无法正常恢复，请手动查看并解除屏蔽",
                 )
-            if transaction not in self._reported_stops:
-                self._reported_stops.add(transaction)
-                target = record.get("target", "")
-                if target not in self._notified_targets:
-                    self._notified_targets.add(target)
-                    self.recoveryStopped.emit(transaction, target)
-        self._poll_reason = "status_missing"
-        if self._worker is not None:
-            exitcode = self._worker.poll()
-            if isinstance(exitcode, int):
-                self._warn_worker("process exited", self._worker_path, exitcode)
-                self._worker = None
-        self._compatible_worker = False
-        if not self._requests_enabled and not self._has_work():
-            self._drop_lease()
-            # Read a completed result below before idling; idle is not proof of restoration.
-            if not self._pending and self.status["state"] in {"idle", "restored", "error"}:
-                if self.status.get("accepts_begin"):
-                    self.status = dict(self.status, accepts_begin=False)
-                    self.changed.emit(dict(self.status))
-                return
-        # Capability must be observed before writing any heartbeat. In
-        # particular, stale status may still belong to a live legacy owner;
-        # starting another process does not mean we won its singleton lock.
+            )
+        if transaction not in self._reported_stops:
+            self._reported_stops.add(transaction)
+            target = record.get("target", "")
+            if target not in self._notified_targets:
+                self._notified_targets.add(target)
+                self.recoveryStopped.emit(transaction, target)
+
+    def _reap_exited_worker(self) -> None:
+        """Log unexpected child process exits without touching stderr contents."""
+        if self._worker is None:
+            return
+        exitcode = self._worker.poll()
+        if isinstance(exitcode, int):
+            self._warn_worker("process exited", self._worker_path, exitcode)
+            self._worker = None
+
+    def _should_idle_without_worker(self) -> bool:
+        """Drop lease and stay idle when requests are disabled and no recovery work exists."""
+        if self._requests_enabled or self._has_work():
+            return False
+        self._drop_lease()
+        # Read a completed result below before idling; idle is not proof of restoration.
+        if not self._pending and self.status["state"] in {"idle", "restored", "error"}:
+            if self.status.get("accepts_begin"):
+                self.status = dict(self.status, accepts_begin=False)
+                self.changed.emit(dict(self.status))
+            return True
+        return False
+
+    def _read_effective_status(self) -> tuple[dict | None, bool]:
+        """Read ``status.json``, apply stop overrides, and return ``(status, is_fresh)``."""
         value = _read_json(self._root / "status.json")
         if value and value.get("transaction") in self._historical_stops:
             # A terminal task heartbeat can outlive its stopped journal. Do not
@@ -393,95 +455,107 @@ class IdentityBridge(QObject):
                 diagnostic_code="recovery_stopped",
                 message="无法正常恢复，请手动查看并解除屏蔽",
             )
-        fresh = False
-        if value and value.get("state") in _STATES:
-            self._poll_reason = "status_expired"
-            try:
-                age = (datetime.now(UTC) - datetime.fromisoformat(value["updated_at"])).total_seconds()
-                fresh = -5 <= age < 8
-            except (KeyError, ValueError, TypeError):
-                pass
-        completion = None
-        if self._pending:
-            result = _read_json(self._root / "results" / (self._pending + ".json"))
-            if result and result.get("transaction") == self._pending and result.get("state") in _FINAL:
-                self._pending = None
-                completion = result
-                self._apply(result)
-        if fresh:
-            if self._pending and value.get("transaction") == self._pending and value.get("state") in _FINAL:
-                self._pending = None
-                self._apply(value)
-            if value.get("steam_lifecycle") != self._lifecycle:
-                self._poll_reason = "old_lifecycle"
-                self._last_compatible_seen = float("-inf")
-                self._drop_lease()
-                state = (
-                    "recovery_pending"
-                    if self._pending or value["state"] in _BUSY
-                    else "restored"
-                    if value["state"] == "restored"
-                    else "error"
-                )
-                self._set(
-                    state,
-                    "检测到旧版身份组件；请关闭旧版助手，等待组件完成恢复并自动退出，新识别已暂停",
-                    value.get("target") or self.status.get("target", ""),
-                    self._pending or value.get("transaction", ""),
-                )
-                return
-            exiting = value.get("worker_exiting") is True
-            self._poll_reason = "worker_exiting" if exiting else "fresh"
-            if not exiting:
-                self._last_compatible_seen = now
-                if not self._renew_lease(now):
-                    return
-                self._compatible_worker = True
-            else:
-                self._drop_lease()
-            if (
-                self._pending
-                and now - self._pending_since > 30
-                and value.get("state") == "idle"
-                and not (self._root / "requests" / (self._pending + ".json")).exists()
-                and not self._pending_on_disk()
-            ):
-                lost = self._pending
-                self._pending = None
-                self._set(
-                    "error", "识别请求未完成，未发现待恢复操作；可以重试", self.status.get("target", ""), lost
-                )
-                return
-            if (
-                completion is not None
-                and self.status.get("diagnostic_code")
-                and value.get("state") in {"idle", "restored", "error"}
-            ):
-                # Give the controller/log one poll to observe a durable result
-                # even if the worker has already returned to idle.
-                self._apply(completion)
-            elif (
-                self._pending is None
-                or value.get("transaction") == self._pending
-                or value.get("state") == "recovery_pending"
-            ):
-                self._apply(value, allow_begin=not exiting)
-            if not exiting:
-                return
+        if not value or value.get("state") not in _STATES:
+            return value, False
+        self._poll_reason = "status_expired"
+        return value, _is_status_fresh(value)
+
+    def _consume_pending_result(self) -> dict | None:
+        """Consume a durable terminal result file for the active pending transaction."""
+        if not self._pending:
+            return None
+        result = _read_json(self._root / "results" / (self._pending + ".json"))
+        if result and result.get("transaction") == self._pending and result.get("state") in _FINAL:
+            self._pending = None
+            self._apply(result)
+            return result
+        return None
+
+    def _handle_fresh_status(self, value: dict, completion: dict | None, now: float) -> bool:
+        """Process a fresh worker heartbeat; return True if polling is finished for this tick."""
+        if self._pending and value.get("transaction") == self._pending and value.get("state") in _FINAL:
+            self._pending = None
+            self._apply(value)
+        if value.get("steam_lifecycle") != self._lifecycle:
+            self._reject_incompatible_lifecycle(value)
+            return True
+        exiting = value.get("worker_exiting") is True
+        self._poll_reason = "worker_exiting" if exiting else "fresh"
+        if not exiting:
+            self._last_compatible_seen = now
+            if not self._renew_lease(now):
+                return True
+            self._compatible_worker = True
+        else:
+            self._drop_lease()
+        if self._detect_lost_pending_request(value, now):
+            return True
+        self._apply_fresh_status_update(value, completion, exiting=exiting)
+        return not exiting
+
+    def _reject_incompatible_lifecycle(self, value: dict) -> None:
+        """Reject heartbeats from an older worker contract without renewing our lease."""
+        self._poll_reason = "old_lifecycle"
+        self._last_compatible_seen = float("-inf")
+        self._drop_lease()
+        state = (
+            "recovery_pending"
+            if self._pending or value["state"] in _BUSY
+            else "restored"
+            if value["state"] == "restored"
+            else "error"
+        )
+        self._set(
+            state,
+            "检测到旧版身份组件；请关闭旧版助手，等待组件完成恢复并自动退出，新识别已暂停",
+            value.get("target") or self.status.get("target", ""),
+            self._pending or value.get("transaction", ""),
+        )
+
+    def _detect_lost_pending_request(self, value: dict, now: float) -> bool:
+        """Fail a timed-out request only when the worker is idle and no disk claim/journal exists."""
+        if (
+            self._pending
+            and now - self._pending_since > 30
+            and value.get("state") == "idle"
+            and not (self._root / "requests" / (self._pending + ".json")).exists()
+            and not self._pending_on_disk()
+        ):
+            lost = self._pending
+            self._pending = None
+            self._set(
+                "error", "识别请求未完成，未发现待恢复操作；可以重试", self.status.get("target", ""), lost
+            )
+            return True
+        return False
+
+    def _apply_fresh_status_update(self, value: dict, completion: dict | None, *, exiting: bool) -> None:
+        """Apply worker status while giving durable completion diagnostics one poll to be seen."""
+        if (
+            completion is not None
+            and self.status.get("diagnostic_code")
+            and value.get("state") in {"idle", "restored", "error"}
+        ):
+            # Give the controller/log one poll to observe a durable result
+            # even if the worker has already returned to idle.
+            self._apply(completion)
         elif (
+            self._pending is None
+            or value.get("transaction") == self._pending
+            or value.get("state") == "recovery_pending"
+        ):
+            self._apply(value, allow_begin=not exiting)
+
+    def _in_worker_outage_grace(self, value: dict | None, now: float) -> bool:
+        """Keep a verified blocked/preparing worker's lease for 30s across brief status gaps."""
+        return (
             now - self._last_compatible_seen < _WORKER_GRACE_SECONDS
             and self.status.get("state") in {"preparing", "blocked"}
             and (value is None or value.get("steam_lifecycle") == self._lifecycle)
-        ):
-            # A status-file read gap is not proof of parent death or teammate
-            # departure. Keep this already verified owner's lease for 30s;
-            # no new request can use a stale capability acknowledgement.
-            self._poll_reason = "worker_outage_grace"
-            self.status["accepts_begin"] = False
-            self._renew_lease(now)
-            return
-        else:
-            self._drop_lease()
+        )
+
+    def _downgrade_stale_accepts_begin(self) -> None:
+        """Revoke begin capability once a previously fresh worker heartbeat expires."""
         if self.status.get("accepts_begin"):
             self._set(
                 "recovery_pending" if self._pending else "preparing",
@@ -489,33 +563,35 @@ class IdentityBridge(QObject):
                 self.status.get("target", ""),
                 self._pending or self.status.get("transaction", ""),
             )
-        if now - self._last_launch >= 5:
-            if not self._requests_enabled and not self._has_work():
-                return
-            self._last_launch = now
-            helper = resolve_helper_path()
-            if not helper.is_file():
-                self._warn_worker("file missing", helper)
-                self._set("error", "未找到支持队友身份识别的联机组件")
-                return
-            try:
-                previous, logged_at = self._last_start_log
-                if previous != str(helper) or now - logged_at >= 30:
-                    self._last_start_log = (str(helper), now)
-                    info(f"Starting identity worker: helper={helper}")
-                self._worker = (
-                    _launch_worker(helper) if self._slot is None else _launch_worker(helper, self._slot)
-                )
-                self._worker_path = helper
-                self._set(
-                    "recovery_pending" if self._pending else "preparing",
-                    "正在连接独立恢复组件",
-                    self.status.get("target", ""),
-                    self._pending or self.status.get("transaction", ""),
-                )
-            except OSError:
-                self._warn_worker("launch failed", helper)
-                self._set("error", "无法启动身份识别组件；请重新打开应用以继续恢复")
+
+    def _launch_worker_if_needed(self, now: float) -> None:
+        """Throttled launch of the detached native recovery worker when work or requests exist."""
+        if now - self._last_launch < 5 or (not self._requests_enabled and not self._has_work()):
+            return
+        self._last_launch = now
+        helper = resolve_helper_path()
+        if not helper.is_file():
+            self._warn_worker("file missing", helper)
+            self._set("error", "未找到支持队友身份识别的联机组件")
+            return
+        try:
+            previous, logged_at = self._last_start_log
+            if previous != str(helper) or now - logged_at >= 30:
+                self._last_start_log = (str(helper), now)
+                info(f"Starting identity worker: helper={helper}")
+            self._worker = (
+                _launch_worker(helper) if self._slot is None else _launch_worker(helper, self._slot)
+            )
+            self._worker_path = helper
+            self._set(
+                "recovery_pending" if self._pending else "preparing",
+                "正在连接独立恢复组件",
+                self.status.get("target", ""),
+                self._pending or self.status.get("transaction", ""),
+            )
+        except OSError:
+            self._warn_worker("launch failed", helper)
+            self._set("error", "无法启动身份识别组件；请重新打开应用以继续恢复")
 
     def _renew_lease(self, now):
         if now - self._last_lease < 1:

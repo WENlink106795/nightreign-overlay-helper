@@ -487,3 +487,31 @@ def test_hud_reset_survives_shutdown_removing_all_content(core, store, reset, sc
         reloaded.flush()
         if reloaded is not store:
             reloaded.deleteLater()
+
+
+def test_reassert_topmost_skips_when_already_topmost_and_reasserts_on_slip(
+    core: Core, window: OverlayWindow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[int] = []
+    monkeypatch.setattr(core.backend, "ensure_topmost", calls.append)
+
+    # Probe-backed path (Windows): no SetWindowPos when z-order is already intact.
+    slipped = [False]
+    core.overlays._topmost_probe = lambda _hwnd: slipped[0]
+    core.overlays._reassert_topmost()
+    assert calls == []
+
+    slipped[0] = True
+    core.overlays._reassert_topmost()
+    assert calls == [int(window.winId())]
+
+    # Fallback path (non-Windows): reassert once when dirty, then stay quiet until focus/visibility changes.
+    calls.clear()
+    core.overlays._topmost_probe = None
+    core.overlays._topmost_dirty = True
+    core.overlays._reassert_topmost()
+    core.overlays._reassert_topmost()
+    assert calls == [int(window.winId())]
+    core.overlays.foreground.set_ui_active("main_window", True)
+    core.overlays._reassert_topmost()
+    assert calls == [int(window.winId()), int(window.winId())]

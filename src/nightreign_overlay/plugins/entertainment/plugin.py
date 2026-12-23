@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 
+import numpy as np
 from PyQt6.QtCore import QRect, Qt, pyqtSignal
 from PyQt6.QtWidgets import QWidget
 from qfluentwidgets import FluentIcon
@@ -78,6 +79,9 @@ class EntertainmentPlugin(Plugin):
         self._stream_acquired = False
         self._single_peer_at: float | None = None
         self._detect_limit = 2
+        self._last_frame_key: tuple[int, QRect, QRect | None, int] | None = None
+        self._last_teammates_crop: np.ndarray | None = None
+        self._last_self_crop: np.ndarray | None = None
         self.config.self_down_stop.valueChanged.connect(self._self_enabled_changed)
         self.config.self_recovery_delay.valueChanged.connect(lambda _: self._apply_playback())
         self.config.three_player_only.valueChanged.connect(lambda _: self._apply_playback())
@@ -141,6 +145,38 @@ class EntertainmentPlugin(Plugin):
             self._stop_loop(immediate=True)
         self._update_loop_config()
 
+    def _clear_frame_cache(self) -> None:
+        self._last_frame_key = None
+        self._last_teammates_crop = None
+        self._last_self_crop = None
+
+    def _is_unchanged_settled_frame(
+        self,
+        frame_key: tuple[int, QRect, QRect | None, int],
+        image: np.ndarray,
+        self_image: np.ndarray | None,
+    ) -> bool:
+        """Return True when pixels and context match the last frame and stability counters are settled."""
+        if frame_key != self._last_frame_key or self._last_teammates_crop is None:
+            return False
+        if image.shape != self._last_teammates_crop.shape or not np.array_equal(
+            image, self._last_teammates_crop
+        ):
+            return False
+        if self_image is None:
+            if self._last_self_crop is not None:
+                return False
+        elif (
+            self._last_self_crop is None
+            or self_image.shape != self._last_self_crop.shape
+            or not np.array_equal(self_image, self._last_self_crop)
+        ):
+            return False
+        stable = self.config.stable_detections.value
+        if self._candidate_count < stable:
+            return False
+        return self_image is None or self._self_count >= stable
+
     def _on_frame(self, event: FrameCaptured) -> None:
         if not self._active or self._calibrating or self._pending:
             return
@@ -151,7 +187,6 @@ class EntertainmentPlugin(Plugin):
         image = crop_rgb(event.image, region)
         if image is None or self._executor is None:
             return
-        self._pending = True
         teammate_count = self._teammate_limit()
         if teammate_count != self._detect_limit:
             self._detect_limit = teammate_count
@@ -164,6 +199,20 @@ class EntertainmentPlugin(Plugin):
             else None
         )
         self_image = crop_rgb(event.image, self_region) if self_region is not None else None
+        frame_key = (
+            generation,
+            QRect(region),
+            QRect(self_region) if self_region is not None else None,
+            teammate_count,
+        )
+        if self._is_unchanged_settled_frame(frame_key, image, self_image):
+            if self._self_revived_at is not None:
+                self._apply_playback()
+            return
+        self._last_frame_key = frame_key
+        self._last_teammates_crop = image
+        self._last_self_crop = self_image
+        self._pending = True
 
         def detect():
             teammates = detect_rgb(image, teammate_count=1) if teammate_count == 1 else detect_rgb(image)
@@ -333,6 +382,7 @@ class EntertainmentPlugin(Plugin):
         self._single_peer_at = None
         self._self_revived_at = None
         self._generation += 1
+        self._clear_frame_cache()
         self._active = False
         self._stop_loop(immediate=True)
         capture = self.ctx.services.get(CaptureApi)

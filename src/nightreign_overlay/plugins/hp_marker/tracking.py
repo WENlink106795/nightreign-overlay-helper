@@ -39,6 +39,10 @@ class StructuralHpDetector:
         self._narrow = False
         self._misses = 0
         self._material_active = False
+        self._last_scanline: np.ndarray | None = None
+        self._last_scanline_eval: (
+            tuple[_Reference, np.ndarray, np.ndarray, float, int | None, bool] | None
+        ) = None
         self._material.reset()
 
     def detect(
@@ -67,28 +71,36 @@ class StructuralHpDetector:
             # geometry/material votes and requires current evidence per output.
             return None if material is None else material.usable
         row = image[image.shape[0] // 2 if scanline_y is None else scanline_y]
-        reference = _calibrate(row)
-        if reference is None:
-            # A vanished HUD or invalid start cap cannot contribute old evidence
-            # to a new acquisition, even when its image dimensions are unchanged.
-            self._reset()
-            return None
+        need_primary = self._length is None or not self._narrow
+        same_row = self._last_scanline is not None and np.array_equal(row, self._last_scanline)
+        if same_row and self._last_scanline_eval is not None:
+            reference, response, profile, color, cached_primary, cached_supported = self._last_scanline_eval
+            primary = cached_primary if need_primary else None
+            supported = cached_supported if need_primary else False
+        else:
+            reference = _calibrate(row)
+            if reference is None:
+                # A vanished HUD or invalid start cap cannot contribute old evidence
+                # to a new acquisition, even when its image dimensions are unchanged.
+                self._reset()
+                return None
+            response, profile, color = _cap_profile(row, reference)
+            primary = None
+            supported = False
+            if need_primary:
+                # The expanded crop's midpoint can move at a screen/client edge.
+                # The stateless estimator only needs the original calibrated row.
+                primary = estimate_boundary(row[None]).length
+                supported = primary is not None and _has_boundary_shape(row, primary, reference)
+            self._last_scanline = row.copy()
+            self._last_scanline_eval = (
+                (reference, response, profile, color, primary, supported) if need_primary else None
+            )
 
-        response, profile, color = _cap_profile(row, reference)
         self._profiles.append(profile)
         self._scene.append(row.mean(axis=1) / reference.contrast)
         self._colors.append(color)
-        primary = None
-        # Once a narrow cap is confirmed, verification needs only the response
-        # above; avoid running the more expensive multiscale scan on every frame.
-        if self._length is None or not self._narrow:
-            # The expanded crop's midpoint can move at a screen/client edge.
-            # The stateless estimator only needs the original calibrated row.
-            primary = estimate_boundary(row[None]).length
-            supported = primary is not None and _has_boundary_shape(row, primary, reference)
-            self._boundaries.append(primary if supported else None)
-        else:
-            self._boundaries.append(None)
+        self._boundaries.append(primary if (need_primary and supported) else None)
 
         candidate = self._candidate()
         if self._length is None:

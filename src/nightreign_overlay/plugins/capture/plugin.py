@@ -327,6 +327,28 @@ class CapturePlugin(Plugin):
     def request_frame(self, callback: FrameCallback) -> None:
         self._request(callback)
 
+    def _check_macos_permission(self) -> bool:
+        """Throttle macOS Screen Recording checks to at most once every 2 seconds."""
+        if sys.platform != "darwin":
+            return True
+        now = time.monotonic()
+        if now - self._permission_checked_at >= 2:
+            self._permission_checked_at = now
+            backend = self.ctx.services.get(PlatformBackend)
+            denied = backend is not None and not backend.has_screen_capture_access()
+            if denied and not self._permission_denied:
+                self.ctx.log.warning("Capture blocked by screen recording permission")
+                self._notify_capture_failure("capture_permission")
+            elif self._permission_denied and not denied:
+                self.ctx.log.info("Screen recording permission restored")
+            self._permission_denied = denied
+        return not self._permission_denied
+
+    def _schedule_empty_callback(self, request_id: int, callback: FrameCallback | None) -> None:
+        """Resolve one-shot callbacks asynchronously on the GUI loop when capture is blocked."""
+        if callback is not None:
+            QTimer.singleShot(0, lambda: self._resolve(request_id, None))
+
     def _request(self, callback: FrameCallback | None) -> int | None:
         """Queue one grab on the capture thread; returns its id, or ``None`` when detection is not allowed."""
         self._last_request += 1
@@ -334,30 +356,14 @@ class CapturePlugin(Plugin):
         if callback is not None:
             self._callbacks[request_id] = callback
         # Legacy "仅在游戏时显示和检测": no detection while the game is in the background.
-        if (
+        blocked = (
             not self.config.collection_enabled.value
             or self._capture_testing
             or not self.ctx.services.require(ForegroundPolicy).detection_allowed
-        ):
-            if callback is not None:
-                QTimer.singleShot(0, lambda: self._resolve(request_id, None))
+        )
+        if blocked or not self._check_macos_permission():
+            self._schedule_empty_callback(request_id, callback)
             return None
-        if sys.platform == "darwin":
-            now = time.monotonic()
-            if now - self._permission_checked_at >= 2:
-                self._permission_checked_at = now
-                backend = self.ctx.services.get(PlatformBackend)
-                denied = backend is not None and not backend.has_screen_capture_access()
-                if denied and not self._permission_denied:
-                    self.ctx.log.warning("Capture blocked by screen recording permission")
-                    self._notify_capture_failure("capture_permission")
-                elif self._permission_denied and not denied:
-                    self.ctx.log.info("Screen recording permission restored")
-                self._permission_denied = denied
-            if self._permission_denied:
-                if callback is not None:
-                    QTimer.singleShot(0, lambda: self._resolve(request_id, None))
-                return None
         self._ensure_worker()
         self._grab_requested.emit(
             request_id,
@@ -369,8 +375,22 @@ class CapturePlugin(Plugin):
         )
         return request_id
 
+    def _update_stream_status(self, generation: int, frame: FrameCaptured | None) -> None:
+        """Update the user-visible stream status when a current-generation grab completes."""
+        if (
+            generation != self._generation
+            or not self.config.collection_enabled.value
+            or not self._stream_owners
+        ):
+            return
+        if frame is not None:
+            self._set_capture_status("running", frame.capture_method)
+        elif self.config.mode.value != "mss":
+            self._set_capture_status("waiting")
+
     @pyqtSlot(int, int, object)
     def _on_grabbed(self, request_id: int, generation: int, frame: FrameCaptured | None) -> None:
+        """Publish a completed frame on the GUI thread unless its generation or foreground gate expired."""
         if request_id == self._stream_request:
             self._stream_request = None
         policy = self.ctx.services.require(ForegroundPolicy)
@@ -380,11 +400,7 @@ class CapturePlugin(Plugin):
             self._latest_frame = frame
             if frame is not None:
                 self.ctx.publish(frame)
-        if generation == self._generation and self.config.collection_enabled.value and self._stream_owners:
-            if frame is not None:
-                self._set_capture_status("running", frame.capture_method)
-            elif self.config.mode.value != "mss":
-                self._set_capture_status("waiting")
+        self._update_stream_status(generation, frame)
         self._resolve(request_id, frame)
 
     def _resolve(self, request_id: int, frame: FrameCaptured | None) -> None:
@@ -533,6 +549,47 @@ class _CaptureWorker(QObject):
         self._retry_at = 0.0
         self._retry_delay = 1.0
 
+    def _handle_window_unavailable(self, error: _CaptureWindowUnavailableError) -> None:
+        """Enter exponential backoff (1s -> 2s) while the target game window is closed or recreating."""
+        if not self._waiting:
+            self._log.debug("Capture is waiting for the target window: %s; retrying with backoff", error)
+        self._waiting = True
+        self._failures = 0
+        self._failure_logged = False
+        self._retry_at = time.monotonic() + self._retry_delay
+        self._retry_delay = min(self._retry_delay * 2, 2.0)
+        self._close_backend()
+
+    def _handle_grab_error(self, generation: int, mode: str, process: str) -> None:
+        """Throttle repeated error tracebacks to once per minute and notify after 3 consecutive failures."""
+        self._failures += 1
+        now = time.monotonic()
+        if not self._failure_logged and now - self._last_failure_log >= 60:
+            self._log.exception(
+                "Capture failed in %s mode (process %s); will retry",
+                mode,
+                process or "(auto detect)",
+            )
+            self._last_failure_log = now
+            self._failure_logged = True
+        if self._failures == 3:
+            self.failed.emit(generation)
+        self._retry_at = now + 1
+        self._close_backend()
+
+    def _record_grab_success(self, mode: str, hdr: bool, image: QImage) -> FrameCaptured:
+        """Reset failure/backoff state and wrap the already-owned snapshot without copying pixels again."""
+        if self._failure_logged:
+            self._log.info("Capture recovered in %s mode after %d failures", mode, self._failures)
+        self._failures = 0
+        self._failure_logged = False
+        self._waiting = False
+        self._retry_at = 0.0
+        self._retry_delay = 1.0
+        # All backends return an owned snapshot. Hand it off without copying the pixels
+        # again; producers and consumers must not mutate the image after publication.
+        return FrameCaptured(image, time.monotonic(), hdr, self._selected_method(mode))
+
     @pyqtSlot(int, int, str, str, bool, bool)
     def grab(
         self,
@@ -543,6 +600,7 @@ class _CaptureWorker(QObject):
         hdr: bool,
         allow_foreground_activation: bool,
     ) -> None:
+        """Execute one capture tick on the capture thread and emit the detached result to the GUI thread."""
         if self._paused is not None and self._paused.is_set():
             self.grabbed.emit(request_id, generation, None)
             return
@@ -557,41 +615,12 @@ class _CaptureWorker(QObject):
         try:
             image = self._grab(mode, process, allow_foreground_activation)
         except _CaptureWindowUnavailableError as error:
-            if not self._waiting:
-                self._log.debug("Capture is waiting for the target window: %s; retrying with backoff", error)
-            self._waiting = True
-            self._failures = 0
-            self._failure_logged = False
-            self._retry_at = time.monotonic() + self._retry_delay
-            self._retry_delay = min(self._retry_delay * 2, 2.0)
-            self._close_backend()
+            self._handle_window_unavailable(error)
         except Exception:
-            self._failures += 1
-            now = time.monotonic()
-            if not self._failure_logged and now - self._last_failure_log >= 60:
-                self._log.exception(
-                    "Capture failed in %s mode (process %s); will retry",
-                    mode,
-                    process or "(auto detect)",
-                )
-                self._last_failure_log = now
-                self._failure_logged = True
-            if self._failures == 3:
-                self.failed.emit(generation)
-            self._retry_at = now + 1
-            self._close_backend()
+            self._handle_grab_error(generation, mode, process)
         else:
             if image is not None and not image.isNull():
-                if self._failure_logged:
-                    self._log.info("Capture recovered in %s mode after %d failures", mode, self._failures)
-                self._failures = 0
-                self._failure_logged = False
-                self._waiting = False
-                self._retry_at = 0.0
-                self._retry_delay = 1.0
-                # All backends return an owned snapshot. Hand it off without copying the pixels
-                # again; producers and consumers must not mutate the image after publication.
-                frame = FrameCaptured(image, time.monotonic(), hdr, self._selected_method(mode))
+                frame = self._record_grab_success(mode, hdr, image)
         self.grabbed.emit(request_id, generation, frame)
 
     def _selected_method(self, mode: str) -> str:
@@ -766,9 +795,13 @@ class _MaaCapture:
         self._hwnd = hwnd
 
     def grab(self) -> QImage | None:
+        """Capture the target client area and stamp its verified physical desktop origin."""
         if self._manager is None:
             return None
         before = self._geometry()
+        # Skip native screencap altogether when the client area is zero-sized (e.g. minimized).
+        if before[2] <= 0 or before[3] <= 0:
+            return None
         image = self._manager.screencap()
         if image is None:
             return None
@@ -777,7 +810,7 @@ class _MaaCapture:
         if before != after or after[2] <= 0 or after[3] <= 0:
             return None
         # The DLL captures the client area. Normalize any backend/DPI scaling to native desktop pixels.
-        if image.size().width() != after[2] or image.size().height() != after[3]:
+        if image.width() != after[2] or image.height() != after[3]:
             image = image.scaled(after[2], after[3], Qt.AspectRatioMode.IgnoreAspectRatio)
         image.setOffset(QPoint(after[0], after[1]))
         return image

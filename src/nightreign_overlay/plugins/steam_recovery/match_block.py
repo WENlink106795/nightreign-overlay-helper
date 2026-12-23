@@ -167,61 +167,30 @@ class MatchBlockController(QObject):
             self._ticking = False
 
     def _tick(self):
+        """Reconcile worker slot lifecycle, departure restoration, retries, and peer display."""
         now = self.clock()
         self._observe_block_status(now)
         fresh = self.snapshot_valid and 0 <= now - self.last_snapshot <= 5
         if not fresh:
             self.missing_since.clear()
+        self._update_assigned_slots(now, fresh)
+        recovering = self._is_recovering()
+        candidates = self._start_eligible_holds(now, fresh, recovering)
+        self._log_gate_change(fresh, recovering, candidates)
+        self._message(self._compute_summary_message())
+        self._publish_peer_statuses(now, fresh, recovering)
+
+    def _update_assigned_slots(self, now: float, fresh: bool) -> None:
+        """Release completed worker slots and keep or restore active holds."""
         for index, target in list(self.assigned.items()):
             bridge = self.bridges[index]
             # Release completed slots before considering departure. Otherwise a
             # departed target's retained transaction ID can re-enter restoration
             # forever and gate every later expedition.
             if bridge.status.get("state") in {"idle", "restored", "error"} and not bridge.pending:
-                bridge.authorize_hold("")
-                del self.assigned[index]
-                if not self.enabled or target not in self.peers or target in self.departed:
-                    self.attempted.discard(target)
-                    self.retry_at.pop(target, None)
-                    self.retry_count.pop(target, None)
-                elif (
-                    bridge.status.get("state") == "error"
-                    and bridge.status.get("diagnostic_code") in _RETRYABLE_PREPARATION
-                ) or (
-                    bridge.status.get("state") == "restored"
-                    and bridge.status.get("diagnostic_code") == "block_unconfirmed"
-                ):
-                    # A failed/ambiguous POST may retry only after the native
-                    # owner has verified and durably committed restoration.
-                    count = self.retry_count.get(target, 0) + 1
-                    self.retry_count[target] = count
-                    self.retry_at[target] = now + min(180, 30 * (2 ** min(count - 1, 3)))
-                    info(
-                        f"Match name: block retry scheduled slot={index} attempt={count} "
-                        f"reason={bridge.status.get('diagnostic_code')}"
-                    )
-                self.departed.discard(target)
-                self.missing_since.pop(target, None)
-                info(f"Match name: slot released slot={index} state={bridge.status.get('state')}")
+                self._release_completed_slot(index, target, bridge, now)
                 continue
-            peer = self.peers.get(target)
-            reason = ""
-            if not self.enabled:
-                reason = "disabled"
-            elif self.game_stopped:
-                reason = "game_stopped"
-            elif target in self.departed:
-                reason = "peer_departed"
-            elif peer is not None and peer.relationship in {3, 6}:
-                reason = "became_friend"
-            elif fresh:
-                if peer is None or peer.state not in {"connected", "connecting"}:
-                    since = self.missing_since.setdefault(target, now)
-                    if self.last_snapshot - since >= DEPARTURE_SECONDS:
-                        self.departed.add(target)
-                        reason = "peer_departed"
-            elif now - self.last_snapshot >= SNAPSHOT_GRACE_SECONDS:
-                reason = "snapshot_timeout"
+            reason = self._restore_reason(target, fresh, now)
             # A transient empty list, reconnecting session or missing Ping is
             # allowed for existing holds. New blocks still require fresh Ping.
             keep = not reason
@@ -232,13 +201,113 @@ class MatchBlockController(QObject):
                 target if keep and bridge.status.get("state") in {"preparing", "blocked"} else ""
             )
 
+    def _release_completed_slot(self, index: int, target: str, bridge, now: float) -> None:
+        """Clear slot assignment and schedule exponential backoff on retryable failures."""
+        bridge.authorize_hold("")
+        del self.assigned[index]
+        state = bridge.status.get("state")
+        code = bridge.status.get("diagnostic_code")
+        if not self.enabled or target not in self.peers or target in self.departed:
+            self.attempted.discard(target)
+            self.retry_at.pop(target, None)
+            self.retry_count.pop(target, None)
+        elif self._is_retryable_outcome(state, code):
+            # A failed/ambiguous POST may retry only after the native
+            # owner has verified and durably committed restoration.
+            count = self.retry_count.get(target, 0) + 1
+            self.retry_count[target] = count
+            self.retry_at[target] = now + min(180, 30 * (2 ** min(count - 1, 3)))
+            info(f"Match name: block retry scheduled slot={index} attempt={count} reason={code}")
+        self.departed.discard(target)
+        self.missing_since.pop(target, None)
+        info(f"Match name: slot released slot={index} state={state}")
+
+    @staticmethod
+    def _is_retryable_outcome(state: str | None, code: str | None) -> bool:
+        """Return True for transient preparation errors or compensated unconfirmed blocks."""
+        return (state == "error" and code in _RETRYABLE_PREPARATION) or (
+            state == "restored" and code == "block_unconfirmed"
+        )
+
+    def _restore_reason(self, target: str, fresh: bool, now: float) -> str:
+        """Return a non-empty reason if an active hold on ``target`` must be restored."""
+        if not self.enabled:
+            return "disabled"
+        if self.game_stopped:
+            return "game_stopped"
+        if target in self.departed:
+            return "peer_departed"
+        peer = self.peers.get(target)
+        if peer is not None and peer.relationship in {3, 6}:
+            return "became_friend"
+        if fresh:
+            if peer is None or peer.state not in {"connected", "connecting"}:
+                since = self.missing_since.setdefault(target, now)
+                if self.last_snapshot - since >= DEPARTURE_SECONDS:
+                    self.departed.add(target)
+                    return "peer_departed"
+        elif now - self.last_snapshot >= SNAPSHOT_GRACE_SECONDS:
+            return "snapshot_timeout"
+        return ""
+
+    def _is_recovering(self) -> bool:
+        """Return True if legacy or match workers have unresolved recovery in progress."""
         # Do not start anything while older recovery is unresolved. Other slots
         # can stay blocked normally; their independent owners cannot starve one
         # another's recovery during a network outage.
-        recovering = (
+        legacy_active = (
             self.legacy.status.get("state") not in {"idle", "restored"}
             and self.legacy.status.get("diagnostic_code") != "recovery_stopped"
-        ) or any(b.status.get("state") in {"restoring", "recovery_pending"} for b in self.bridges)
+        )
+        return legacy_active or any(
+            bridge.status.get("state") in {"restoring", "recovery_pending"} for bridge in self.bridges
+        )
+
+    def _start_eligible_holds(self, now: float, fresh: bool, recovering: bool) -> list:
+        """Submit hold requests for ping-ready nonfriend peers when slots are available."""
+        if not (self.enabled and valid_steam_id(self.account) and fresh and not recovering):
+            return []
+        for target, deadline in list(self.retry_at.items()):
+            if now >= deadline:
+                self.attempted.discard(target)
+                del self.retry_at[target]
+        candidates = [
+            peer
+            for peer in self.peers.values()
+            if peer.relationship == 0
+            and peer.state == "connected"
+            and type(peer.ping_ms) is int
+            and peer.ping_ms >= 0
+            and peer.steam_id not in self.attempted
+        ]
+        for peer in candidates:
+            available = self._next_available_slot()
+            if available is None:
+                break
+            bridge = self.bridges[available]
+            bridge.expected_account = self.account
+            bridge.authorize_hold(peer.steam_id)  # publish authorization before request
+            if bridge.begin(peer.steam_id):
+                self.assigned[available] = peer.steam_id
+                self.attempted.add(peer.steam_id)
+                info("Match name: nonfriend hold requested")
+            else:
+                bridge.authorize_hold("")
+        return candidates
+
+    def _next_available_slot(self) -> int | None:
+        """Return the first unassigned worker slot currently accepting new requests."""
+        return next(
+            (
+                index
+                for index, bridge in enumerate(self.bridges)
+                if index not in self.assigned and bridge.status.get("accepts_begin")
+            ),
+            None,
+        )
+
+    def _log_gate_change(self, fresh: bool, recovering: bool, candidates: list) -> None:
+        """Log allowlisted gate counts only when the diagnostic tuple changes."""
         reason = (
             "disabled"
             if not self.enabled
@@ -248,46 +317,10 @@ class MatchBlockController(QObject):
             if recovering
             else "ping_ready"
         )
-        candidates = []
-        if self.enabled and valid_steam_id(self.account) and fresh and not recovering:
-            for target, deadline in list(self.retry_at.items()):
-                if now >= deadline:
-                    self.attempted.discard(target)
-                    del self.retry_at[target]
-            candidates = [
-                p
-                for p in self.peers.values()
-                if p.relationship == 0
-                and p.state == "connected"
-                and type(p.ping_ms) is int
-                and p.ping_ms >= 0
-                and p.steam_id not in self.attempted
-            ]
-            for peer in candidates:
-                available = next(
-                    (
-                        i
-                        for i, b in enumerate(self.bridges)
-                        if i not in self.assigned and b.status.get("accepts_begin")
-                    ),
-                    None,
-                )
-                if available is None:
-                    break
-                bridge = self.bridges[available]
-                bridge.expected_account = self.account
-                bridge.authorize_hold(peer.steam_id)  # publish authorization before request
-                if bridge.begin(peer.steam_id):
-                    self.assigned[available] = peer.steam_id
-                    self.attempted.add(peer.steam_id)
-                    info("Match name: nonfriend hold requested")
-                else:
-                    bridge.authorize_hold("")
-
         diagnostic = (
             reason,
             len(self.peers),
-            sum(p.relationship == 0 for p in self.peers.values()),
+            sum(peer.relationship == 0 for peer in self.peers.values()),
             len(candidates),
             len(self.assigned),
         )
@@ -298,24 +331,22 @@ class MatchBlockController(QObject):
                 f"eligible={diagnostic[3]} assigned={diagnostic[4]}"
             )
 
-        states = {b.status.get("state") for b in [self.legacy, *self.bridges]}
-        if "recovery_pending" in states:
-            message = "recovery_pending"
-        elif "restoring" in states:
-            message = "restoring"
-        elif "blocked" in states:
-            message = "blocked"
-        elif "preparing" in states:
-            message = "preparing"
-        elif not self.enabled:
-            message = "disabled"
-        elif "error" in states:
-            message = "retry_wait" if self.retry_at else "error"
-        elif not valid_steam_id(self.account):
-            message = "account_missing"
-        else:
-            message = "retry_wait" if self.retry_at else "enabled"
-        self._message(message)
+    def _compute_summary_message(self) -> str:
+        """Aggregate legacy and match worker states into a single controller status key."""
+        states = {bridge.status.get("state") for bridge in [self.legacy, *self.bridges]}
+        for priority_state in ("recovery_pending", "restoring", "blocked", "preparing"):
+            if priority_state in states:
+                return priority_state
+        if not self.enabled:
+            return "disabled"
+        if "error" in states:
+            return "retry_wait" if self.retry_at else "error"
+        if not valid_steam_id(self.account):
+            return "account_missing"
+        return "retry_wait" if self.retry_at else "enabled"
+
+    def _publish_peer_statuses(self, now: float, fresh: bool, recovering: bool) -> None:
+        """Re-observe bridge states and emit peer status snapshot only when changed."""
         self._observe_block_status(now)
         statuses = self._block_status.snapshot(
             self.peers if not self.game_stopped else {},

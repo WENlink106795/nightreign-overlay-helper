@@ -48,8 +48,55 @@ from nightreign_overlay.plugins.map_detect.map_id_model import MapIdListModel
 from nightreign_overlay.plugins.map_detect.map_info import Position
 from nightreign_overlay.ui.overlay import OverlayConfig, OverlayManager, OverlayWindow
 
+_COMBO_STYLESHEET = (
+    "QComboBox { color: white; background: rgba(53, 69, 87, 235);"
+    " border: 1px solid #92bde3; border-radius: 4px; padding: 2px 24px 2px 8px; }"
+    "QComboBox:hover { background: rgba(72, 102, 129, 245); }"
+    "QComboBox:disabled { color: #a9b3bc; border-color: #687f96; }"
+    "QComboBox QAbstractItemView { color: white; background: #354557;"
+    " selection-background-color: #486681; }"
+)
+_APPLY_BUTTON_STYLESHEET = (
+    "QPushButton { color: white; background: rgba(53, 69, 87, 235); border: 1px solid #92bde3;"
+    " border-radius: 4px; padding: 3px 8px; font-weight: bold; }"
+    "QPushButton:hover { background: rgba(72, 102, 129, 245); }"
+    "QPushButton:pressed { background: #20344a; }"
+)
+_MAP_ID_PANEL_STYLESHEET = (
+    "QFrame { background: #263442; border: 1px solid #74899f; }"
+    "QListView { color: white; background: #263442; border: 0; }"
+    "QListView::item { padding: 4px 8px; }"
+    "QListView::item:selected { background: #486681; }"
+)
+_MENU_STYLESHEET = (
+    "QMenu { color: white; background: #263442; border: 1px solid #74899f;"
+    " font-size: 12px; padding: 3px; }"
+    "QMenu::item { padding: 3px 12px; }"
+    "QMenu::item:selected { background: #54728e; }"
+)
+_POPUP_BASE_STYLESHEET = (
+    "QFrame { background: #263442; border: 1px solid #74899f; }"
+    "QPushButton { color: white; background: #3a4d60; border: 1px solid #687f96; padding: 4px; }"
+    "QPushButton:hover { background: #54728e; }"
+)
+_POPUP_INLINE_EXTRA = (
+    "QPushButton[selected=true] { background: #486681; }QPushButton:pressed { background: #20344a; }"
+)
+_NAVIGATION_KEYS = frozenset(
+    {
+        Qt.Key.Key_Up,
+        Qt.Key.Key_Down,
+        Qt.Key.Key_Home,
+        Qt.Key.Key_End,
+        Qt.Key.Key_PageUp,
+        Qt.Key.Key_PageDown,
+    }
+)
+
 
 class _FilterCombo(QComboBox):
+    """Combo box that can delegate popup display to an inline non-activating panel."""
+
     choicesRequested = pyqtSignal()
     inline = False
     columns = 1
@@ -69,14 +116,7 @@ class _FilterCombo(QComboBox):
             super().wheelEvent(event)
 
     def keyPressEvent(self, event) -> None:
-        if self.columns > 1 and event.key() in (
-            Qt.Key.Key_Up,
-            Qt.Key.Key_Down,
-            Qt.Key.Key_Home,
-            Qt.Key.Key_End,
-            Qt.Key.Key_PageUp,
-            Qt.Key.Key_PageDown,
-        ):
+        if self.columns > 1 and event.key() in _NAVIGATION_KEYS:
             self.showPopup()
             return
         super().keyPressEvent(event)
@@ -111,6 +151,7 @@ class _DiamondButton(QPushButton):
         super().leaveEvent(event)
 
     def clear_hover_visual(self) -> None:
+        """Reset hover styling when popup dismissal swallows the matching leave event."""
         self._hovered = False
         self.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, False)
         self.update()
@@ -122,9 +163,16 @@ class _DiamondButton(QPushButton):
         painter.setPen(
             QPen(QColor("white") if self._hovered else QColor(0, 0, 0, 210), 2 if self._hovered else 1)
         )
-        w, h = self.width() - 1, self.height() - 1
+        width, height = self.width() - 1, self.height() - 1
         painter.drawPolygon(
-            QPolygon([QPoint(w // 2, 1), QPoint(w - 1, h // 2), QPoint(w // 2, h - 1), QPoint(1, h // 2)])
+            QPolygon(
+                [
+                    QPoint(width // 2, 1),
+                    QPoint(width - 1, height // 2),
+                    QPoint(width // 2, height - 1),
+                    QPoint(1, height // 2),
+                ]
+            )
         )
         painter.setPen(QColor("black") if self.unset else QColor("white"))
         painter.drawText(self.rect().translated(0, -1), Qt.AlignmentFlag.AlignCenter, self.text())
@@ -148,7 +196,7 @@ class ManualFilterOverlay(OverlayWindow):
         earth_shiftings: Sequence[tuple[int, str]],
         nightlords: Sequence[tuple[int, str]],
     ) -> None:
-        # OverlayWindow.__init__ calls should_be_visible(), so these must exist first.
+        # OverlayWindow.__init__ calls should_be_visible(), so these flags must exist first.
         self._map_open = False
         self._capture_hidden = False
         config = OverlayConfig("", {"input_mode": "locked"}, lambda *_: None)
@@ -167,6 +215,18 @@ class ManualFilterOverlay(OverlayWindow):
         self._popup: QWidget | None = None
         self._popup_anchor: QWidget | None = None
 
+        self._init_filter_combos(tr, earth_shiftings, nightlords)
+        self._init_top_layouts(tr)
+        self._init_status_controls(tr)
+        self._apply_control_size()
+
+    def _init_filter_combos(
+        self,
+        tr: Callable[..., str],
+        earth_shiftings: Sequence[tuple[int, str]],
+        nightlords: Sequence[tuple[int, str]],
+    ) -> None:
+        """Create terrain, nightlord, and direct map-ID dropdown widgets."""
         self.earth_shifting_combo = _FilterCombo(self)
         self.earth_shifting_combo.setPlaceholderText(tr("manual_filter.unselected"))
         for earth_shifting, name in earth_shiftings:
@@ -188,28 +248,22 @@ class ManualFilterOverlay(OverlayWindow):
         self.map_id_combo.setAccessibleName(tr("manual_filter.map_id"))
         self.map_id_combo.setEnabled(False)
         self.map_id_combo.activated.connect(self._map_id_activated)
-        self._combos = (self.earth_shifting_combo, self.nightlord_combo, self.map_id_combo)
 
-        combo_style = (
-            "QComboBox { color: white; background: rgba(53, 69, 87, 235);"
-            " border: 1px solid #92bde3; border-radius: 4px; padding: 2px 24px 2px 8px; }"
-            "QComboBox:hover { background: rgba(72, 102, 129, 245); }"
-            "QComboBox:disabled { color: #a9b3bc; border-color: #687f96; }"
-            "QComboBox QAbstractItemView { color: white; background: #354557;"
-            " selection-background-color: #486681; }"
-        )
+        self._combos = (self.earth_shifting_combo, self.nightlord_combo, self.map_id_combo)
         for combo in self._combos:
-            combo.setStyleSheet(combo_style)
+            combo.setStyleSheet(_COMBO_STYLESHEET)
             combo.choicesRequested.connect(lambda combo=combo: self._show_combo_choices(combo))
 
-        row = QHBoxLayout()
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(8)
-        row.addWidget(QLabel(tr("manual_filter.earth_shifting"), self))
-        row.addWidget(self.earth_shifting_combo)
-        row.addWidget(QLabel(tr("manual_filter.nightlord"), self))
-        row.addWidget(self.nightlord_combo)
-        row.addStretch(1)
+    def _init_top_layouts(self, tr: Callable[..., str]) -> None:
+        """Arrange the top-left filter bars over the transparent map canvas."""
+        first_row = QHBoxLayout()
+        first_row.setContentsMargins(0, 0, 0, 0)
+        first_row.setSpacing(8)
+        first_row.addWidget(QLabel(tr("manual_filter.earth_shifting"), self))
+        first_row.addWidget(self.earth_shifting_combo)
+        first_row.addWidget(QLabel(tr("manual_filter.nightlord"), self))
+        first_row.addWidget(self.nightlord_combo)
+        first_row.addStretch(1)
 
         map_id_row = QHBoxLayout()
         map_id_row.setContentsMargins(0, 0, 0, 0)
@@ -221,10 +275,12 @@ class ManualFilterOverlay(OverlayWindow):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 10, 6, 6)
         layout.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        layout.addLayout(row)
+        layout.addLayout(first_row)
         layout.addLayout(map_id_row)
         layout.addStretch(1)
 
+    def _init_status_controls(self, tr: Callable[..., str]) -> None:
+        """Create bottom-right candidate count, hint, and apply-now controls."""
         self.status_label = QLabel("", self)
         self.status_label.hide()
         self.filter_hint = QLabel(tr("manual_filter.filter_hint"), self)
@@ -235,51 +291,46 @@ class ManualFilterOverlay(OverlayWindow):
         self.apply_button = QPushButton(tr("manual_filter.apply_now"), self)
         self.apply_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.apply_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.apply_button.setStyleSheet(
-            "QPushButton { color: white; background: rgba(53, 69, 87, 235); border: 1px solid #92bde3;"
-            " border-radius: 4px; padding: 3px 8px; font-weight: bold; }"
-            "QPushButton:hover { background: rgba(72, 102, 129, 245); }"
-            "QPushButton:pressed { background: #20344a; }"
-        )
+        self.apply_button.setStyleSheet(_APPLY_BUTTON_STYLESHEET)
         self.apply_button.clicked.connect(lambda _checked=False: self.applyRequested.emit())
         self.apply_button.hide()
-        self._apply_control_size()
 
     # Catalog and filter state ------------------------------------------------------------------
 
     def set_catalog(self, catalog: ManualFilterCatalog) -> None:
+        """Bind the POI/boss/castle catalog and create map-pinned point buttons once."""
         if self.catalog is catalog:
             return
         self.catalog = catalog
         for pos in catalog.all_positions():
-            position = _PointButton("+", self)
-            position.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            position.setCursor(Qt.CursorShape.PointingHandCursor)
-            position.clicked.connect(lambda _checked=False, p=pos: self._show_base_popup(p))
-            position.hide()
-            self.position_buttons[pos] = position
-
-            badge = _PointButton("+", self)
-            badge.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            badge.setCursor(Qt.CursorShape.PointingHandCursor)
-            badge.clicked.connect(lambda _checked=False, p=pos: self._show_badge_popup(p))
-            badge.hide()
-            self.badge_buttons[pos] = badge
+            self.position_buttons[pos] = self._create_point_button(
+                _PointButton, lambda _checked=False, p=pos: self._show_base_popup(p)
+            )
+            self.badge_buttons[pos] = self._create_point_button(
+                _PointButton, lambda _checked=False, p=pos: self._show_badge_popup(p)
+            )
         for point in catalog.named_positions():
-            button = (_DiamondButton if point.kind == "boss" else _PointButton)("+", self)
-            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            button.setCursor(Qt.CursorShape.PointingHandCursor)
-            button.clicked.connect(lambda _checked=False, p=point: self._show_named_popup(p))
-            button.hide()
-            self.named_buttons[point] = button
+            cls = _DiamondButton if point.kind == "boss" else _PointButton
+            self.named_buttons[point] = self._create_point_button(
+                cls, lambda _checked=False, p=point: self._show_named_popup(p)
+            )
         self._layout_position_buttons()
+
+    def _create_point_button(
+        self, button_cls: type[QPushButton], on_click: Callable[..., None]
+    ) -> QPushButton:
+        button = button_cls("+", self)
+        button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        button.clicked.connect(on_click)
+        button.hide()
+        return button
 
     def reset_selection(self) -> None:
         """Restore entry defaults without treating the reset as user input."""
         earth_blocker = QSignalBlocker(self.earth_shifting_combo)
         nightlord_blocker = QSignalBlocker(self.nightlord_combo)
-        # Force the placeholder state on every entry, even when the previous
-        # session left a recognized terrain selected.
+        # Force the placeholder state on every entry, even when a previous session left a terrain.
         self.earth_shifting_combo.setCurrentIndex(-1)
         self.earth_shifting_combo.setPlaceholderText(self._tr("manual_filter.unselected"))
         self.nightlord_combo.setCurrentIndex(0)
@@ -291,6 +342,7 @@ class ManualFilterOverlay(OverlayWindow):
         self.show_select_earth_shifting()
 
     def set_recognized_parameters(self, earth_shifting: int | None, nightlord: int | None) -> None:
+        """Apply auto-recognized terrain and nightlord without emitting user-change signals."""
         earth_blocker = QSignalBlocker(self.earth_shifting_combo)
         nightlord_blocker = QSignalBlocker(self.nightlord_combo)
         earth_index = self.earth_shifting_combo.findData(earth_shifting)
@@ -303,6 +355,7 @@ class ManualFilterOverlay(OverlayWindow):
         self.refresh_positions()
 
     def clear_poi_choices(self) -> None:
+        """Clear explicit and inferred POI choices and hide any active popup."""
         self.explicit_choices.clear()
         self.inferred_choices.clear()
         self._recognizing_pos = None
@@ -315,12 +368,14 @@ class ManualFilterOverlay(OverlayWindow):
         explicit: dict[Position | NamedPoint, PoiChoice],
         inferred: dict[Position | NamedPoint, PoiChoice],
     ) -> None:
+        """Update displayed explicit and inferred choices and repaint point controls."""
         self.explicit_choices = dict(explicit)
         self.inferred_choices = dict(inferred)
         self._recognizing_pos = None
         self._refresh_buttons()
 
     def set_candidate_ids(self, map_ids: Sequence[int]) -> None:
+        """Populate the direct map-ID selector with currently matching candidates."""
         if self._popup_anchor is self.map_id_combo:
             self.close_popup()
         self.map_id_model.set_ids(map_ids)
@@ -333,6 +388,7 @@ class ManualFilterOverlay(OverlayWindow):
             self.mapIdSelected.emit(int(map_id))
 
     def refresh_positions(self) -> None:
+        """Recompute visible filter points for the selected terrain and nightlord."""
         if self.catalog is None or self.earth_shifting is None:
             self._visible_positions = set()
         else:
@@ -340,6 +396,7 @@ class ManualFilterOverlay(OverlayWindow):
         self._refresh_buttons()
 
     def set_auto_recognizing(self, pos: Position | None) -> None:
+        """Mark ``pos`` as currently running single-point auto recognition."""
         self._recognizing_pos = pos
         self._refresh_buttons()
 
@@ -410,6 +467,7 @@ class ManualFilterOverlay(OverlayWindow):
         return self._popup_anchor is self.map_id_combo
 
     def set_keep_game_focus(self, enabled: bool) -> None:
+        """Toggle between non-activating inline choice panels and native Qt popups."""
         self.close_popup()
         super().set_keep_game_focus(enabled)
         for combo in self._combos:
@@ -429,29 +487,19 @@ class ManualFilterOverlay(OverlayWindow):
         if combo is self.map_id_combo:
             self._show_map_id_choices()
             return
-
-        def choose(index: int) -> None:
-            combo.setCurrentIndex(index)
-
-        self._show_popup(
-            combo,
-            [(combo.itemText(i), None, lambda idx=i: choose(idx)) for i in range(combo.count())],
-            columns=combo.columns,
-            selected=combo.currentIndex(),
-        )
+        options = [
+            (combo.itemText(idx), None, lambda selected_idx=idx: combo.setCurrentIndex(selected_idx))
+            for idx in range(combo.count())
+        ]
+        self._show_popup(combo, options, columns=combo.columns, selected=combo.currentIndex())
 
     def _show_map_id_choices(self) -> None:
+        """Display the scrollable list view for direct map-ID selection."""
         self.close_popup()
         if not self.map_id_combo.count():
             return
-        inline = self._keep_game_focus
         contents = QFrame()
-        contents.setStyleSheet(
-            "QFrame { background: #263442; border: 1px solid #74899f; }"
-            "QListView { color: white; background: #263442; border: 0; }"
-            "QListView::item { padding: 4px 8px; }"
-            "QListView::item:selected { background: #486681; }"
-        )
+        contents.setStyleSheet(_MAP_ID_PANEL_STYLESHEET)
         layout = QVBoxLayout(contents)
         layout.setContentsMargins(1, 1, 1, 1)
         view = QListView(contents)
@@ -467,9 +515,14 @@ class ManualFilterOverlay(OverlayWindow):
         )
         layout.addWidget(view)
         self._popup_anchor = self.map_id_combo
-        self._show_scroll_panel(contents, self.map_id_combo, inline=inline)
+        self._show_scroll_panel(contents, self.map_id_combo, inline=self._keep_game_focus)
+
+    def _named_choice_label(self, ctype: int) -> str:
+        assert self.catalog is not None
+        return (self.catalog.info.get_name(ctype) or str(ctype)) if ctype else self._tr("manual_filter.empty")
 
     def _show_named_popup(self, point: NamedPoint) -> None:
+        """Open boss/castle choices as either an inline panel or a QMenu."""
         if self.catalog is None or self.earth_shifting is None:
             return
         choices = self.catalog.named_options(
@@ -478,33 +531,24 @@ class ManualFilterOverlay(OverlayWindow):
         if self._keep_game_focus:
             current = self._display_choice(point)
             selected = choices.index(current.base) if current and current.base in choices else -1
-            self._show_popup(
-                self.named_buttons[point],
-                [
-                    (
-                        (self.catalog.info.get_name(ctype) or str(ctype))
-                        if ctype
-                        else self._tr("manual_filter.empty"),
-                        None,
-                        lambda value=ctype: self.poiChoiceChanged.emit(point, PoiChoice(value, None)),
-                    )
-                    for ctype in choices
-                ],
-                columns=1,
-                selected=selected,
-            )
+            options = [
+                (
+                    self._named_choice_label(ctype),
+                    None,
+                    lambda value=ctype: self.poiChoiceChanged.emit(point, PoiChoice(value, None)),
+                )
+                for ctype in choices
+            ]
+            self._show_popup(self.named_buttons[point], options, columns=1, selected=selected)
             return
+        self._show_named_menu(point, choices)
+
+    def _show_named_menu(self, point: NamedPoint, choices: list[int]) -> None:
         self.close_popup()
         menu = QMenu(self)
-        menu.setStyleSheet(
-            "QMenu { color: white; background: #263442; border: 1px solid #74899f;"
-            " font-size: 12px; padding: 3px; }"
-            "QMenu::item { padding: 3px 12px; }"
-            "QMenu::item:selected { background: #54728e; }"
-        )
+        menu.setStyleSheet(_MENU_STYLESHEET)
         for ctype in choices:
-            name = self.catalog.info.get_name(ctype) if ctype else self._tr("manual_filter.empty")
-            action = menu.addAction(name or str(ctype))
+            action = menu.addAction(self._named_choice_label(ctype))
             action.triggered.connect(
                 lambda _checked=False, value=ctype: self._popup_choice(
                     lambda: self.poiChoiceChanged.emit(point, PoiChoice(value, None))
@@ -513,8 +557,7 @@ class ManualFilterOverlay(OverlayWindow):
         self._popup = menu
         self._popup_anchor = self.named_buttons[point]
         menu.aboutToHide.connect(self._clear_popup_hover)
-        anchor = self._popup_anchor
-        menu.popup(anchor.mapToGlobal(QPoint(0, anchor.height())))
+        menu.popup(self._popup_anchor.mapToGlobal(QPoint(0, self._popup_anchor.height())))
 
     def _show_base_popup(self, pos: Position) -> None:
         if self.catalog is None or self.earth_shifting is None or pos == self._recognizing_pos:
@@ -533,7 +576,11 @@ class ManualFilterOverlay(OverlayWindow):
                 options.append((self._tr("manual_filter.empty"), None, lambda: self._choose_base(pos, EMPTY)))
             else:
                 options.append(
-                    (None, self.catalog.base_image(base), lambda b=base: self._choose_base(pos, b))
+                    (
+                        None,
+                        self.catalog.base_image(base),
+                        lambda selected=base: self._choose_base(pos, selected),
+                    )
                 )
         self._show_popup(self.position_buttons[pos], options)
 
@@ -548,16 +595,14 @@ class ManualFilterOverlay(OverlayWindow):
             self.earth_shifting, self.nightlord, self.explicit_choices, pos, displayed.base
         ):
             if subicon is None:
-                options.append(
-                    (
-                        self._tr("manual_filter.empty"),
-                        None,
-                        lambda: self._choose_badge(pos, None),
-                    )
-                )
+                options.append((self._tr("manual_filter.empty"), None, lambda: self._choose_badge(pos, None)))
             else:
                 options.append(
-                    (None, self.catalog.subicon_image(subicon), lambda s=subicon: self._choose_badge(pos, s))
+                    (
+                        None,
+                        self.catalog.subicon_image(subicon),
+                        lambda selected=subicon: self._choose_badge(pos, selected),
+                    )
                 )
         self._show_popup(self.badge_buttons[pos], options)
 
@@ -569,6 +614,30 @@ class ManualFilterOverlay(OverlayWindow):
         if displayed is not None:
             self.poiChoiceChanged.emit(pos, PoiChoice(displayed.base, subicon))
 
+    def _create_popup_button(
+        self,
+        popup: QFrame,
+        text: str | None,
+        image: Image.Image | None,
+        callback: Callable[[], None],
+        *,
+        is_list_item: bool,
+        is_selected: bool,
+    ) -> QPushButton:
+        button = QPushButton(text or "", popup)
+        button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        if is_list_item:
+            button.setProperty("selected", is_selected)
+            button.setMinimumHeight(24)
+        else:
+            button.setFixedSize(80 if text else 42, 42)
+        if image is not None:
+            button.setIcon(QIcon(_pil_pixmap(image)))
+            button.setIconSize(QSize(34, 34))
+        button.clicked.connect(lambda _checked=False, cb=callback: self._popup_choice(cb))
+        return button
+
     def _show_popup(
         self,
         anchor: QWidget,
@@ -578,50 +647,39 @@ class ManualFilterOverlay(OverlayWindow):
         selected: int = -1,
         scrollable: bool = False,
     ) -> None:
+        """Render a grid of choice buttons attached to ``anchor``."""
         self.close_popup()
         if not options:
             return
         inline = self._keep_game_focus
         popup = QFrame() if inline or scrollable else QFrame(None, Qt.WindowType.Popup)
-        popup.setStyleSheet(
-            "QFrame { background: #263442; border: 1px solid #74899f; }"
-            "QPushButton { color: white; background: #3a4d60; border: 1px solid #687f96; padding: 4px; }"
-            "QPushButton:hover { background: #54728e; }"
-            + (
-                "QPushButton[selected=true] { background: #486681; }"
-                "QPushButton:pressed { background: #20344a; }"
-                if inline
-                else ""
-            )
-        )
+        popup.setStyleSheet(_POPUP_BASE_STYLESHEET + (_POPUP_INLINE_EXTRA if inline else ""))
         grid = QGridLayout(popup)
         grid.setContentsMargins(6, 6, 6, 6)
         grid.setSpacing(4)
+        is_list_item = scrollable or (inline and columns == 1)
         for index, (text, image, callback) in enumerate(options):
-            button = QPushButton(text or "", popup)
-            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            button.setCursor(Qt.CursorShape.PointingHandCursor)
-            if scrollable or (inline and columns == 1):
-                button.setProperty("selected", index == selected)
-                button.setMinimumHeight(24)
-            else:
-                button.setFixedSize(80 if text else 42, 42)
-            if image is not None:
-                button.setIcon(QIcon(_pil_pixmap(image)))
-                button.setIconSize(QSize(34, 34))
-            button.clicked.connect(lambda _checked=False, cb=callback: self._popup_choice(cb))
+            button = self._create_popup_button(
+                popup,
+                text,
+                image,
+                callback,
+                is_list_item=is_list_item,
+                is_selected=(index == selected),
+            )
             grid.addWidget(button, index // columns, index % columns)
         popup.adjustSize()
         self._popup_anchor = anchor
         if inline or scrollable:
             self._show_scroll_panel(popup, anchor, inline=inline)
-        else:
-            popup.move(anchor.mapToGlobal(QPoint(0, anchor.height())))
-            self._popup = popup
-            popup.installEventFilter(self)
-            popup.show()
+            return
+        popup.move(anchor.mapToGlobal(QPoint(0, anchor.height())))
+        self._popup = popup
+        popup.installEventFilter(self)
+        popup.show()
 
     def _show_scroll_panel(self, contents: QWidget, anchor: QWidget, *, inline: bool) -> None:
+        """Wrap ``contents`` in a bounded scroll area anchored within overlay bounds."""
         panel = QScrollArea(self)
         if not inline:
             panel.setWindowFlags(Qt.WindowType.Popup)
@@ -636,30 +694,39 @@ class ManualFilterOverlay(OverlayWindow):
         width = min(size.width() + (bar if size.height() > height_limit else 0), self.width())
         height = min(size.height() + (bar if size.width() > width else 0), height_limit)
         panel.setFixedSize(width, height)
-        x = max(0, min(top.x(), self.width() - width))
-        y = below if below + height <= self.height() else max(0, top.y() - height)
+        x_pos = max(0, min(top.x(), self.width() - width))
+        y_pos = below if below + height <= self.height() else max(0, top.y() - height)
         self._popup = panel
         QApplication.instance().installEventFilter(self)
         if inline:
-            panel.move(x, y)
+            panel.move(x_pos, y_pos)
             panel.raise_()
         else:
-            panel.move(self.mapToGlobal(QPoint(x, y)))
+            panel.move(self.mapToGlobal(QPoint(x_pos, y_pos)))
         panel.show()
 
     def _popup_choice(self, callback: Callable[[], None]) -> None:
         self.close_popup()
         callback()
 
+    def _dismiss_inline_popup_on_press(self, popup: QWidget, watched: object, event: QEvent) -> bool | None:
+        """Close an inline/map-ID panel when the user clicks outside its bounds."""
+        if event.type() != QEvent.Type.MouseButtonPress or not isinstance(watched, QWidget):
+            return None
+        inside = popup.rect().contains(popup.mapFromGlobal(event.globalPosition().toPoint()))
+        in_popup = watched is popup or popup.isAncestorOf(watched)
+        if inside and in_popup:
+            return None
+        self.close_popup()
+        return in_popup or watched is self or self.isAncestorOf(watched)
+
     def eventFilter(self, watched, event) -> bool:
+        """Dismiss inline panels on outside clicks and clear stale hover on popup hide."""
         popup = self._popup
         if popup is not None and (self.inline_choices_open or self.map_id_choices_open):
-            if event.type() == QEvent.Type.MouseButtonPress and isinstance(watched, QWidget):
-                inside = popup.rect().contains(popup.mapFromGlobal(event.globalPosition().toPoint()))
-                in_popup = watched is popup or popup.isAncestorOf(watched)
-                if not (inside and in_popup):
-                    self.close_popup()
-                    return in_popup or watched is self or self.isAncestorOf(watched)
+            consumed = self._dismiss_inline_popup_on_press(popup, watched, event)
+            if consumed is not None:
+                return consumed
             if watched is popup and event.type() == QEvent.Type.Hide:
                 self._forget_popup()
         if watched is self._popup and event.type() == QEvent.Type.Hide:
@@ -690,6 +757,7 @@ class ManualFilterOverlay(OverlayWindow):
         return popup
 
     def close_popup(self) -> None:
+        """Close and schedule deletion of the active choice popup, if any."""
         popup = self._forget_popup()
         if popup is not None:
             popup.close()
@@ -699,55 +767,69 @@ class ManualFilterOverlay(OverlayWindow):
     def _display_choice(self, pos: Position | NamedPoint) -> PoiChoice | None:
         return self.inferred_choices.get(pos, self.explicit_choices.get(pos))
 
+    def _refresh_badge_button(self, pos: Position, choice: PoiChoice | None) -> None:
+        """Update the corner attribute/condition badge button next to a POI button."""
+        badge = self.badge_buttons[pos]
+        show_badge = False
+        if choice is not None and choice.base != EMPTY and self.earth_shifting is not None:
+            assert self.catalog is not None
+            options = self.catalog.subicon_options(
+                self.earth_shifting, self.nightlord, self.explicit_choices, pos, choice.base
+            )
+            show_badge = any(subicon is not None for subicon in options)
+        badge.setVisible(show_badge)
+        if not show_badge or choice is None:
+            return
+        badge.setIcon(QIcon())
+        badge.setText("+")
+        badge.setStyleSheet(_choice_style(choice.subicon is UNSET))
+        if choice.subicon is None:
+            badge.setText("")
+        elif choice.subicon is not UNSET:
+            assert self.catalog is not None
+            badge.setText("")
+            badge.setIcon(QIcon(_pil_pixmap(self.catalog.subicon_image(choice.subicon))))
+            badge.setIconSize(badge.size() - QSize(2, 2))
+        badge.raise_()
+
+    def _refresh_position_button(self, pos: Position, button: QPushButton) -> None:
+        visible = pos in self._visible_positions
+        button.setVisible(visible)
+        if not visible:
+            self.badge_buttons[pos].hide()
+            return
+        recognizing = pos == self._recognizing_pos
+        choice = self._display_choice(pos)
+        button.setEnabled(not recognizing)
+        button.setIcon(QIcon())
+        button.setText("…" if recognizing else "+" if choice is None else "")
+        button.setStyleSheet(_choice_style(choice is None))
+        if choice is not None and choice.base != EMPTY:
+            assert self.catalog is not None
+            button.setIcon(QIcon(_pil_pixmap(self.catalog.base_image(choice.base))))
+            button.setIconSize(button.size() - QSize(4, 4))
+        self._refresh_badge_button(pos, choice)
+
+    def _refresh_named_button(self, point: NamedPoint, button: QPushButton) -> None:
+        assert self.catalog is not None
+        button.setVisible(point in self._visible_positions)
+        choice = self._display_choice(point)
+        button.setText("+" if choice is None else "✓")
+        button.setStyleSheet(_choice_style(choice is None))
+        if isinstance(button, _DiamondButton):
+            button.unset = choice is None
+            button.update()
+        name = self.catalog.info.get_name(choice.base) if choice and choice.base else ""
+        button.setToolTip(name or "")
+        button.raise_()
+
     def _refresh_buttons(self) -> None:
         if self.catalog is None:
             return
         for pos, button in self.position_buttons.items():
-            visible = pos in self._visible_positions
-            button.setVisible(visible)
-            badge = self.badge_buttons[pos]
-            if not visible:
-                badge.hide()
-                continue
-            recognizing = pos == self._recognizing_pos
-            choice = self._display_choice(pos)
-            button.setEnabled(not recognizing)
-            button.setIcon(QIcon())
-            button.setText("…" if recognizing else "+" if choice is None else "")
-            button.setStyleSheet(_choice_style(choice is None))
-            if choice is not None and choice.base != EMPTY:
-                button.setIcon(QIcon(_pil_pixmap(self.catalog.base_image(choice.base))))
-                button.setIconSize(button.size() - QSize(4, 4))
-
-            show_badge = False
-            if choice is not None and choice.base != EMPTY and self.earth_shifting is not None:
-                options = self.catalog.subicon_options(
-                    self.earth_shifting, self.nightlord, self.explicit_choices, pos, choice.base
-                )
-                show_badge = any(subicon is not None for subicon in options)
-            badge.setVisible(show_badge)
-            if show_badge:
-                badge.setIcon(QIcon())
-                badge.setText("+")
-                badge.setStyleSheet(_choice_style(choice.subicon is UNSET))
-                if choice.subicon is None:
-                    badge.setText("")
-                elif choice.subicon is not UNSET:
-                    badge.setText("")
-                    badge.setIcon(QIcon(_pil_pixmap(self.catalog.subicon_image(choice.subicon))))
-                    badge.setIconSize(badge.size() - QSize(2, 2))
-                badge.raise_()
+            self._refresh_position_button(pos, button)
         for point, button in self.named_buttons.items():
-            button.setVisible(point in self._visible_positions)
-            choice = self._display_choice(point)
-            button.setText("+" if choice is None else "✓")
-            button.setStyleSheet(_choice_style(choice is None))
-            if isinstance(button, _DiamondButton):
-                button.unset = choice is None
-                button.update()
-            name = self.catalog.info.get_name(choice.base) if choice and choice.base else ""
-            button.setToolTip(name or "")
-            button.raise_()
+            self._refresh_named_button(point, button)
         self.status_label.raise_()
         self.filter_hint.raise_()
         self.apply_button.raise_()
@@ -779,45 +861,17 @@ class ManualFilterOverlay(OverlayWindow):
         self._layout_position_buttons()
         self._layout_status()
 
-    def _layout_position_buttons(self) -> None:
-        scale = max(0.1, self.width() / 750)
-        diameter = max(9, round(38 * scale))
-        badge_size = max(7, round(18 * scale))
-        badge_offset = max(1, round(3 * scale))
-        for pos, button in self.position_buttons.items():
-            x, y = round(pos[0] * scale), round(pos[1] * scale)
-            button.setGeometry(x - diameter // 2, y - diameter // 2, diameter, diameter)
-            badge = self.badge_buttons[pos]
-            badge.setGeometry(
-                x + diameter // 2 - badge_size + badge_offset,
-                y + diameter // 2 - badge_size + badge_offset,
-                badge_size,
-                badge_size,
-            )
-
+    def _layout_named_buttons(self, scale: float, diameter: int) -> None:
+        """Position boss diamonds and castle squares, stacking rooftop/basement above/below castle."""
         for point, button in self.named_buttons.items():
             size = max(1, round(diameter * (1.0 if point.kind == "boss" else 1.2)))
-            x, y = (round(value * scale) for value in point.pos)
-            left = x - size // 2
-            if point.kind == "castle":
-                left -= round(size / 2)
-            button.setGeometry(left, y - size // 2, size, size)
+            cx, cy = (round(value * scale) for value in point.pos)
+            left = cx - size // 2 - (round(size / 2) if point.kind == "castle" else 0)
+            button.setGeometry(left, cy - size // 2, size, size)
             if point.kind == "boss":
-                button.setMask(
-                    QRegion(
-                        QPolygon(
-                            [
-                                QPoint(size // 2, 0),
-                                QPoint(size - 1, size // 2),
-                                QPoint(size // 2, size - 1),
-                                QPoint(0, size // 2),
-                            ]
-                        )
-                    )
-                )
+                button.setMask(_diamond_region(size))
 
-        # The rooftop/basement points share the castle's neighborhood. Stack
-        # their controls against the relocated castle instead of the map labels.
+        # Rooftop/basement points share the castle's neighborhood; stack against the relocated castle.
         for point, castle in self.named_buttons.items():
             if point.kind != "castle":
                 continue
@@ -831,13 +885,29 @@ class ManualFilterOverlay(OverlayWindow):
                     rect.y() - boss.height() if above else rect.y() + rect.height(),
                 )
 
+    def _layout_position_buttons(self) -> None:
+        scale = max(0.1, self.width() / 750)
+        diameter = max(9, round(38 * scale))
+        badge_size = max(7, round(18 * scale))
+        badge_offset = max(1, round(3 * scale))
+        for pos, button in self.position_buttons.items():
+            cx, cy = round(pos[0] * scale), round(pos[1] * scale)
+            button.setGeometry(cx - diameter // 2, cy - diameter // 2, diameter, diameter)
+            self.badge_buttons[pos].setGeometry(
+                cx + diameter // 2 - badge_size + badge_offset,
+                cy + diameter // 2 - badge_size + badge_offset,
+                badge_size,
+                badge_size,
+            )
+        self._layout_named_buttons(scale, diameter)
+
     def _layout_status(self) -> None:
         self.status_label.adjustSize()
         scale = max(0.1, self.width() / 750)
         margin = max(4, round(8 * scale))
-        x = max(0, self.width() - self.status_label.width() - margin)
-        y = max(0, self.height() - self.status_label.height() - margin)
-        self.status_label.move(x, y)
+        x_pos = max(0, self.width() - self.status_label.width() - margin)
+        y_pos = max(0, self.height() - self.status_label.height() - margin)
+        self.status_label.move(x_pos, y_pos)
         self.filter_hint.setWordWrap(False)
         hint_size = self.filter_hint.sizeHint()
         hint_width = min(hint_size.width(), max(1, self.width() - 2 * margin))
@@ -845,13 +915,13 @@ class ManualFilterOverlay(OverlayWindow):
         self.filter_hint.setWordWrap(wrap_hint)
         hint_height = self.filter_hint.heightForWidth(hint_width) if wrap_hint else hint_size.height()
         self.filter_hint.setGeometry(
-            self.width() - margin - hint_width, max(0, y - hint_height - 2), hint_width, hint_height
+            self.width() - margin - hint_width, max(0, y_pos - hint_height - 2), hint_width, hint_height
         )
         self.apply_button.adjustSize()
         self.apply_button.setFixedHeight(self.status_label.height())
         self.apply_button.move(
-            max(0, x - self.apply_button.width() - round(6 * scale)),
-            y,
+            max(0, x_pos - self.apply_button.width() - round(6 * scale)),
+            y_pos,
         )
 
     def _on_earth_shifting_changed(self, index: int) -> None:
@@ -907,13 +977,29 @@ class ManualFilterOverlay(OverlayWindow):
         super().dispose()
 
 
+def _diamond_region(size: int) -> QRegion:
+    """Build a diamond-shaped hit mask matching ``_DiamondButton``."""
+    return QRegion(
+        QPolygon(
+            [
+                QPoint(size // 2, 0),
+                QPoint(size - 1, size // 2),
+                QPoint(size // 2, size - 1),
+                QPoint(0, size // 2),
+            ]
+        )
+    )
+
+
 def _pil_pixmap(image: Image.Image) -> QPixmap:
+    """Convert a PIL image to an owned QPixmap for button icons."""
     rgba = image.convert("RGBA")
     data = rgba.tobytes("raw", "RGBA")
     return QPixmap.fromImage(QImage(data, rgba.width, rgba.height, QImage.Format.Format_RGBA8888).copy())
 
 
 def _choice_style(unset: bool) -> str:
+    """Return POI point button stylesheet for unset vs. selected/inferred state."""
     background = "rgba(255, 255, 255, 80)" if unset else "rgba(100, 100, 100, 85)"
     color = "black" if unset else "white"
     return (

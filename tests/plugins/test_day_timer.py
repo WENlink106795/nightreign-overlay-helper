@@ -191,6 +191,37 @@ def test_detector_widens_day_ii_and_iii_regions_around_the_day_i_box(
     assert result.scores[day - 1] < 0.8
 
 
+def test_detector_reuses_scores_for_unchanged_roi(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    label = QImage(str(_TEMPLATES / "eng_1.png")).scaledToHeight(40)
+    frame = QImage(800, 200, QImage.Format.Format_RGB32)
+    frame.fill(0)
+    painter = QPainter(frame)
+    painter.drawImage(100, 50, label)
+    painter.end()
+    region = QRect(100, 50, label.width(), 40)
+
+    detector = DayDetector(_TEMPLATES)
+    calls = 0
+    real_match = day_detector.cv2.matchTemplate
+
+    def count_match(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_match(*args, **kwargs)
+
+    monkeypatch.setattr(day_detector.cv2, "matchTemplate", count_match)
+    first = detector.detect(frame, region, "eng", 0.8)
+    assert first is not None and first.day == 1 and calls > 0
+    first_calls = calls
+    second = detector.detect(frame, region, "eng", 0.8)
+    assert second is not None and second.day == 1 and second.scores == first.scores
+    assert calls == first_calls
+    strict = detector.detect(frame, region, "eng", 0.0)
+    assert strict is not None and strict.day is None and calls == first_calls
+
+
 def _timer_plugin(
     store: ConfigStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[DayTimerPlugin, list[float]]:
